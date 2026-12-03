@@ -1,0 +1,38 @@
+{
+  "name": "agent-init",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "skills:preview": "node scripts/preview-skills.mjs",
+    "pi:prepare": "node scripts/prepare-pi.mjs",
+    "tauri": "tauri",
+    "openspec": "openspec",
+    "check": "vue-tsc --noEmit",
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "~2.9.0",
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@fission-ai/openspec": "2.2.0",
+    "@playwright/test": "^1.65.2",
+    "@tauri-apps/cli": "^2",
+    "@vitejs/plugin-vue": "^6.0.7",
+    "typescript": "~6.0.3",
+    "vite": "^8.0.16",
+    "vue-tsc": "^3.3.5"
+  },
+  "engines": {
+    "node": ">=22.20.0"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.2",
+    "tar": "8.0.5"
+  }
+}

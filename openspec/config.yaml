@@ -1,0 +1,23 @@
+schema: spec-driven
+
+context: |
+  Language: zh-CN. 文档使用中文，保留 OpenSpec 结构标题及 SHALL/MUST 关键词。
+  项目：agent-init，轻量级跨平台桌面工具，业务功能待定义。
+  目标平台：Windows、macOS、Linux；当前验证环境为 Windows。
+  技术栈：Tauri 2 + Vue 3 + TypeScript + Vite；后端语言 Rust。
+  包管理：npm，提交 package-lock.json 和 src-tauri/Cargo.lock。
+  前端采用 Vue Composition API 和 script setup，开启 TypeScript 严格检查。
+  优先使用 Tauri 官方插件，按实际需求最小化配置系统权限。
+  暂不引入路由、状态管理、UI 组件库、数据库或网络服务。
+  验证：npm run build；cargo check --manifest-path src-tauri/Cargo.toml。
+  桌面开发：npm run tauri dev；打包：npm run tauri build。
+
+rules:
+  proposal:
+    - 说明用户问题、变更范围和不包含的内容。
+  design:
+    - 涉及系统能力时说明权限、平台差异和依赖取舍。
+  specs:
+    - 使用 SHALL 或 MUST 描述可验证要求，每项要求至少包含一个 Scenario。
+  tasks:
+    - 使用可勾选任务，并包含与变更相称的验证工作。

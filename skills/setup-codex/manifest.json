@@ -1,0 +1,166 @@
+{
+  "schemaVersion": 1,
+  "name": "setup-codex",
+  "version": "1.6.0",
+  "platform": "codex",
+  "displayName": "Codex",
+  "steps": [
+    "detect",
+    "download",
+    "install",
+    "configure",
+    "verify"
+  ],
+  "targets": [
+    {
+      "os": "windows",
+      "arch": "x64",
+      "kind": "cli",
+      "product": "codex",
+      "version": "0.173.0",
+      "adapter": "codex-cli-responses",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "responses"
+      },
+      "artifact": {
+        "urls": [
+          "https://github.com/openai/codex/releases/download/rust-v0.173.0/codex-x86_64-pc-windows-msvc.exe.tar.gz"
+        ],
+        "redirectOrigins": [
+          "https://release-assets.githubusercontent.com"
+        ],
+        "sha256": "cab5be1737a9a030b0455953ba36a1fd779fed9869d726a32f2a9d3247d65540",
+        "install": {
+          "operation": "extractExecutable",
+          "member": "codex-x86_64-pc-windows-msvc.exe"
+        }
+      }
+    },
+    {
+      "os": "windows",
+      "arch": "arm64",
+      "kind": "cli",
+      "product": "codex",
+      "version": "0.173.0",
+      "adapter": "codex-cli-responses",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "responses"
+      },
+      "artifact": {
+        "urls": [
+          "https://github.com/openai/codex/releases/download/rust-v0.173.0/codex-aarch64-pc-windows-msvc.exe.tar.gz"
+        ],
+        "redirectOrigins": [
+          "https://release-assets.githubusercontent.com"
+        ],
+        "sha256": "0bad751ba7bab0f6cce48fe2fea76aeaac01e11fadf5ace601fce0032b1694f5",
+        "install": {
+          "operation": "extractExecutable",
+          "member": "codex-aarch64-pc-windows-msvc.exe"
+        }
+      }
+    },
+    {
+      "os": "macos",
+      "arch": "x64",
+      "kind": "cli",
+      "product": "codex",
+      "version": "0.173.0",
+      "adapter": "codex-cli-responses",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "responses"
+      },
+      "artifact": {
+        "urls": [
+          "https://github.com/openai/codex/releases/download/rust-v0.173.0/codex-x86_64-apple-darwin.tar.gz"
+        ],
+        "redirectOrigins": [
+          "https://release-assets.githubusercontent.com"
+        ],
+        "sha256": "3e12f3da9e9fadfabaf1985b27dc7fd6f320a015f5f807670d71cdc4d033f3db",
+        "install": {
+          "operation": "extractExecutable",
+          "member": "codex-x86_64-apple-darwin"
+        }
+      }
+    },
+    {
+      "os": "macos",
+      "arch": "arm64",
+      "kind": "cli",
+      "product": "codex",
+      "version": "0.173.0",
+      "adapter": "codex-cli-responses",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "responses"
+      },
+      "artifact": {
+        "urls": [
+          "https://github.com/openai/codex/releases/download/rust-v0.173.0/codex-aarch64-apple-darwin.tar.gz"
+        ],
+        "redirectOrigins": [
+          "https://release-assets.githubusercontent.com"
+        ],
+        "sha256": "b86f5558ea21fbbbbd17bab6144484ef22988cc9cefb3e58e2d438b463ad949e",
+        "install": {
+          "operation": "extractExecutable",
+          "member": "codex-aarch64-apple-darwin"
+        }
+      }
+    },
+    {
+      "os": "linux",
+      "arch": "x64",
+      "kind": "cli",
+      "product": "codex",
+      "version": "0.173.0",
+      "adapter": "codex-cli-responses",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "responses"
+      },
+      "artifact": {
+        "urls": [
+          "https://github.com/openai/codex/releases/download/rust-v0.173.0/codex-x86_64-unknown-linux-musl.tar.gz"
+        ],
+        "redirectOrigins": [
+          "https://release-assets.githubusercontent.com"
+        ],
+        "sha256": "9f2e6e3cc1979d74c262aab702db9c1140d3c7480594e7bc02955544ccd24619",
+        "install": {
+          "operation": "extractExecutable",
+          "member": "codex-x86_64-unknown-linux-musl"
+        }
+      }
+    },
+    {
+      "os": "linux",
+      "arch": "arm64",
+      "kind": "cli",
+      "product": "codex",
+      "version": "0.173.0",
+      "adapter": "codex-cli-responses",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "responses"
+      },
+      "artifact": {
+        "urls": [
+          "https://github.com/openai/codex/releases/download/rust-v0.173.0/codex-aarch64-unknown-linux-musl.tar.gz"
+        ],
+        "redirectOrigins": [
+          "https://release-assets.githubusercontent.com"
+        ],
+        "sha256": "a85c2cbc13783d191e1828c2474e86099a6d9350dddff42aa5fd88b6d07c39cc",
+        "install": {
+          "operation": "extractExecutable",
+          "member": "codex-aarch64-unknown-linux-musl"
+        }
+      }
+    }
+  ]
+}

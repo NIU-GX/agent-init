@@ -1,0 +1,105 @@
+name: 桌面端 CI/CD
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: 构建与测试
+    runs-on: windows-2022
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      - run: npm run test:e2e -- --workers=2
+      - run: rustup default stable
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+
+  package:
+    name: 打包 ${{ matrix.target }}
+    needs: verify
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-2022, target: x86_64-pc-windows-msvc, bundle: nsis, ext: exe }
+          - { runner: windows-2022, target: aarch64-pc-windows-msvc, bundle: nsis, ext: exe }
+          - { runner: macos-15, target: aarch64-apple-darwin, bundle: dmg, ext: dmg }
+          - { runner: macos-15, target: x86_64-apple-darwin, bundle: dmg, ext: dmg }
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu, bundle: deb, ext: deb }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, bundle: deb, ext: deb }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+          cache: npm
+      - name: 配置发布版 Skill 来源
+        env:
+          SKILL_INDEX_URL: ${{ vars.SKILL_INDEX_URL }}
+          SKILL_PUBLIC_KEY_PEM: ${{ vars.SKILL_PUBLIC_KEY_PEM }}
+        run: node .github/scripts/configure-bundle.mjs
+      - name: 安装 Linux 构建依赖
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libdbus-1-dev libssl-dev pkg-config
+      - run: rustup default stable
+      - run: rustup target add ${{ matrix.target }}
+      - run: npm ci
+      - name: 构建安装包和目标架构的 Pi
+        env:
+          TAURI_ENV_ARCH: ${{ startsWith(matrix.target, 'aarch64-') && 'aarch64' || 'x86_64' }}
+        run: npm run tauri -- build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} -- --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ matrix.target }}
+          path: src-tauri/target/${{ matrix.target }}/release/bundle/${{ matrix.bundle }}/*.${{ matrix.ext }}
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: 发布安装包
+    needs: package
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: release-${{ github.ref }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-*
+          path: installers
+          merge-multiple: true
+      - name: 将完整安装包发布到 GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          shopt -s nullglob
+          files=(installers/*)
+          [[ ${#files[@]} -eq 6 ]] || { echo '需要六个独立的安装包'; exit 1; }
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --draft --title "Token Matrix $TAG" --generate-notes
+          fi
+          [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" == true ]] || { echo '此版本已发布'; exit 1; }
+          gh release upload "$TAG" "${files[@]}" --clobber
+          gh release edit "$TAG" --draft=false

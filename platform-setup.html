@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>安装助手 · Skill 浏览器模拟</title></head><body>
+<div id="tm-install-preview" lang="zh-CN">
+  <div class="tm-window">
+    <header class="tm-header"><div class="tm-brand"><span class="tm-mark" aria-hidden="true"><b></b><b></b><b></b></span>Token Matrix</div><span class="tm-divider"></span><span class="tm-caption">安装助手</span></header>
+    <main class="tm-main">
+      <section data-view="choose">
+        <div class="tm-step"><span></span> 第 1 步 / 共 2 步</div>
+        <h1>你想安装哪个平台？</h1>
+        <p class="tm-intro">选一个开始。下载、安装和配置都由助手完成。</p>
+        <p data-catalog-status role="status">正在读取安装信息…（本地预览使用 npm run skills:preview）</p><button class="tm-link" data-action="refresh" hidden>重试</button>
+        <div class="tm-options" hidden>
+          <button class="tm-option tm-codex" data-pick="Codex"><span class="tm-art"><span class="tm-terminal" aria-hidden="true">›<em>_</em></span></span><span class="tm-cardtext"><small>OpenAI</small><strong>Codex</strong><i data-lucide="arrow-up-right" aria-hidden="true"></i></span></button>
+          <button class="tm-option tm-claude" data-pick="Claude"><span class="tm-art"><span class="tm-star" aria-hidden="true">✳</span></span><span class="tm-cardtext"><small>Anthropic</small><strong>Claude</strong><i data-lucide="arrow-up-right" aria-hidden="true"></i></span></button>
+          <button class="tm-option tm-gemini" data-pick="Gemini"><span class="tm-art"><span class="tm-gem" aria-hidden="true">✦</span></span><span class="tm-cardtext"><small>Google</small><strong>Gemini</strong><i data-lucide="arrow-up-right" aria-hidden="true"></i></span></button>
+        </div>
+      </section>
+      <section data-view="key" hidden>
+        <button type="button" class="tm-link" data-action="home"><i data-lucide="arrow-left" aria-hidden="true"></i> 重选平台</button>
+        <div class="tm-step"><span></span> 第 2 步 / 共 2 步</div>
+        <h1>为 <span data-name></span> 填入密钥</h1>
+        <p class="tm-intro">使用 Token Matrix API Key 连接所选平台。</p>
+        <form class="tm-form">
+          <label for="tm-demo-key">API Key</label>
+          <div class="tm-inputrow"><input id="tm-demo-key" type="password" placeholder="请输入示例密钥" autocomplete="off" spellcheck="false" aria-describedby="tm-demo-note"><button class="tm-smallbtn" type="button" data-action="sample">粘贴示例</button></div>
+          <small id="tm-demo-note">原型体验请使用示例密钥。</small>
+          <p class="tm-error" role="alert" hidden></p>
+          <button class="tm-primary" type="submit">开始安装 <i data-lucide="arrow-right" aria-hidden="true"></i></button>
+        </form>
+      </section>
+      <section data-view="progress" hidden>
+        <div class="tm-step"><span></span> 自动安装</div><h1>正在准备 <span data-name></span></h1>
+        <p class="tm-intro" data-live aria-live="polite"></p>
+        <ol class="tm-phases"></ol>
+      </section>
+      <section data-view="ready" hidden><div class="tm-done"><i data-lucide="check" aria-hidden="true"></i></div><h1><span data-name></span> 准备好了</h1><p class="tm-intro">已按所选 Skill 模拟完成安装、配置和连接验证。</p><div class="tm-actions"><button class="tm-primary" data-action="launch">开始使用 <i data-lucide="arrow-up-right" aria-hidden="true"></i></button><button class="tm-link" data-action="home">安装其他平台</button></div></section>
+      <section data-view="launch" hidden><div class="tm-done"><i data-lucide="external-link" aria-hidden="true"></i></div><h1>启动 <span data-name></span></h1><p class="tm-intro">原型演示到此结束。桌面版会在这里打开已配置的客户端。</p><div class="tm-actions"><button class="tm-primary" data-action="home">返回平台选择</button></div></section>
+    </main>
+    <footer class="tm-footer"><span><i data-lucide="monitor" aria-hidden="true"></i> Windows · macOS · Linux</span><span><span data-skill-version>浏览器模拟</span></span></footer>
+  </div>
+  <div class="tm-demo"><label for="tm-scenario">演示场景</label><select id="tm-scenario"><option value="normal">正常安装</option><option value="network">下载线路受限</option><option value="denied">密钥无权限</option></select></div>
+</div>
+<style>
+html{color-scheme:light dark}body{margin:0;padding:clamp(12px,4vw,54px);background:light-dark(#f3f5fa,#131925)}#tm-install-preview{max-width:1024px;margin:auto}
+#tm-install-preview{--tm-bg:light-dark(#f8faff,#172030);--tm-panel:light-dark(#fff,#202c3d);--tm-ink:light-dark(#18243a,#edf2ff);--tm-sub:light-dark(#59677c,#b3c2d6);--tm-line:light-dark(#dbe2ef,#3a485b);--tm-blue:light-dark(#3657d2,#9eb2ff);--tm-btn:light-dark(#3454c9,#aabaff);--tm-btn-text:light-dark(#fff,#122154);color:var(--tm-ink);font:14px/1.5 Inter,"Segoe UI","Microsoft YaHei",sans-serif}
+#tm-install-preview *{box-sizing:border-box}#tm-install-preview [hidden]{display:none!important}#tm-install-preview button,#tm-install-preview input,#tm-install-preview select{font:inherit}#tm-install-preview button{cursor:pointer}
+#tm-install-preview :focus-visible{outline:3px solid var(--tm-blue);outline-offset:3px}
+#tm-install-preview .tm-window{background:var(--tm-bg);border:1px solid var(--tm-line);border-radius:18px;overflow:hidden}
+#tm-install-preview .tm-header,#tm-install-preview .tm-footer{background:var(--tm-panel);display:flex;align-items:center;padding:0 clamp(16px,4%,42px)}
+#tm-install-preview .tm-header{height:68px;gap:15px;border-bottom:1px solid var(--tm-line)}#tm-install-preview .tm-brand{display:flex;align-items:center;gap:10px;font-size:18px;font-weight:650;letter-spacing:-.045em}
+#tm-install-preview .tm-mark{display:inline-grid;grid-template-columns:repeat(3,4px);align-items:center;justify-content:center;gap:2px;height:29px;width:29px;background:var(--tm-btn);border-radius:9px;transform:rotate(-7deg)}#tm-install-preview .tm-mark b{height:9px;background:var(--tm-btn-text);border-radius:2px}#tm-install-preview .tm-mark b:nth-child(2){height:16px}
+#tm-install-preview .tm-divider{width:1px;height:18px;background:var(--tm-line)}#tm-install-preview .tm-caption,#tm-install-preview .tm-intro,#tm-install-preview small,#tm-install-preview .tm-demo{color:var(--tm-sub)}
+#tm-install-preview .tm-main{min-height:416px;padding:42px clamp(18px,6%,64px) 46px;background:radial-gradient(ellipse at 100% 0%,light-dark(#eaf0ff,#263454),transparent 62%),var(--tm-bg)}
+#tm-install-preview h1{margin:8px 0 5px;font-size:clamp(25px,3.7vw,38px);line-height:1.24;font-weight:650;letter-spacing:-.045em}#tm-install-preview .tm-intro{margin:0;font-size:15px}
+#tm-install-preview .tm-step{display:flex;align-items:center;gap:9px;font-size:12px;color:var(--tm-blue);font-weight:600}#tm-install-preview .tm-step>span{width:20px;height:3px;border-radius:2px;background:currentColor}
+#tm-install-preview .tm-options{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-top:26px}
+#tm-install-preview .tm-option{border:1px solid var(--tm-line);padding:0;background:var(--tm-panel);border-radius:14px;overflow:hidden;text-align:left;color:var(--tm-ink);transition:transform .15s,border-color .15s}#tm-install-preview .tm-option:hover{transform:translateY(-3px);border-color:var(--tm-blue)}
+#tm-install-preview .tm-art{position:relative;display:grid;place-items:center;height:101px;overflow:hidden;isolation:isolate;background-color:var(--art-bg);background-image:radial-gradient(var(--art-dot) .8px,transparent .8px);background-size:10px 10px;color:var(--art-ink)}
+#tm-install-preview .tm-codex{--art-bg:light-dark(#e3edf1,#263e47);--art-dot:light-dark(#b8ced5,#38555f);--art-ink:light-dark(#234b58,#adcfd7)}
+#tm-install-preview .tm-claude{--art-bg:light-dark(#f7e8dc,#44362f);--art-dot:light-dark(#dfc4af,#614b3d);--art-ink:light-dark(#ac572e,#e7aa83)}
+#tm-install-preview .tm-gemini{--art-bg:light-dark(#ece8fa,#34304c);--art-dot:light-dark(#cec6e7,#484261);--art-ink:light-dark(#7262ba,#c6b5ff)}
+#tm-install-preview .tm-terminal{border:2.5px solid currentColor;border-radius:9px;padding:0 7px 3px;font:600 30px/1.05 Consolas,monospace;transform:rotate(-7deg)}#tm-install-preview .tm-terminal em{font-style:normal;font-size:19px}#tm-install-preview .tm-star{font:54px/1 Georgia,serif;transform:rotate(-9deg)}#tm-install-preview .tm-gem{font:58px/1 Georgia,serif}
+#tm-install-preview .tm-cardtext{display:grid;grid-template-columns:1fr auto;align-items:center;padding:15px 17px 16px}#tm-install-preview .tm-cardtext small{grid-column:1/-1;font-size:12px}#tm-install-preview .tm-cardtext strong{font-size:23px;line-height:1.2;font-weight:550;letter-spacing:-.035em}#tm-install-preview .tm-cardtext svg{width:18px;color:var(--tm-sub)}
+#tm-install-preview .tm-footer{justify-content:space-between;min-height:44px;border-top:1px solid var(--tm-line);color:var(--tm-sub);font-size:12px;gap:10px}#tm-install-preview .tm-footer span,#tm-install-preview .tm-link,#tm-install-preview .tm-primary{display:inline-flex;align-items:center;gap:8px}#tm-install-preview .tm-footer svg,#tm-install-preview .tm-link svg,#tm-install-preview .tm-primary svg{width:16px;height:16px}
+#tm-install-preview .tm-demo{display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:9px;font-size:12px}#tm-install-preview .tm-demo select{border:1px solid var(--tm-line);border-radius:6px;background:var(--tm-panel);color:var(--tm-ink);padding:4px 6px}
+#tm-install-preview .tm-link{background:none;border:0;color:var(--tm-blue);padding:5px 0}#tm-install-preview [data-view=key]>.tm-link{margin-bottom:15px}
+#tm-install-preview .tm-form{max-width:460px;display:grid;gap:6px;margin-top:19px}#tm-install-preview .tm-form label{font-weight:600}#tm-install-preview .tm-inputrow{display:flex;gap:7px}#tm-install-preview .tm-inputrow input{width:0;min-width:0;flex:1;color:var(--tm-ink);background:var(--tm-panel);border:1px solid var(--tm-line);border-radius:9px;padding:10px 13px}
+#tm-install-preview .tm-smallbtn{background:var(--tm-panel);color:var(--tm-ink);border:1px solid var(--tm-line);border-radius:9px;padding:8px 12px}#tm-install-preview .tm-primary{justify-self:start;border:0;border-radius:9px;padding:11px 17px;background:var(--tm-btn);color:var(--tm-btn-text);font-weight:600}#tm-install-preview .tm-form .tm-primary{margin-top:10px}#tm-install-preview .tm-error{margin:3px 0;color:light-dark(#a53235,#ffadb0)}
+#tm-install-preview .tm-phases{list-style:none;display:grid;gap:8px;padding:0;margin:24px 0 0}#tm-install-preview .tm-phases li{display:flex;align-items:center;gap:10px;color:var(--tm-sub)}#tm-install-preview .tm-phases b{display:grid;place-items:center;width:24px;height:24px;border:1px solid var(--tm-line);border-radius:50%;font-size:12px}#tm-install-preview .tm-phases [aria-current=step]{font-weight:650;color:var(--tm-blue)}#tm-install-preview .tm-phases [aria-current=step] b{background:var(--tm-btn);border-color:var(--tm-btn);color:var(--tm-btn-text)}
+#tm-install-preview .tm-done{display:grid;place-items:center;border-radius:14px;width:48px;height:48px;margin:15px 0 19px;background:light-dark(#e0efe7,#243e35);color:light-dark(#237449,#94d5ad)}#tm-install-preview .tm-actions{display:flex;gap:20px;align-items:center;flex-wrap:wrap;margin-top:28px}
+@media(max-width:560px){#tm-install-preview .tm-options{grid-template-columns:1fr;gap:9px}#tm-install-preview .tm-option{display:grid;grid-template-columns:78px 1fr}#tm-install-preview .tm-art{height:73px}#tm-install-preview .tm-cardtext{padding:10px 15px}#tm-install-preview .tm-cardtext strong{font-size:20px}#tm-install-preview .tm-main{padding-top:27px;min-height:355px}#tm-install-preview .tm-header{height:54px}}
+@media(prefers-reduced-motion:reduce){#tm-install-preview .tm-option{transition:none}#tm-install-preview .tm-option:hover{transform:none}}
+</style>
+<script type="module">
+import { connectCatalog } from '/preview-catalog.mjs';
+
+const root = document.getElementById('tm-install-preview');
+const get = selector => root.querySelector(selector);
+const all = selector => [...root.querySelectorAll(selector)];
+const key = get('#tm-demo-key'), scenario = get('#tm-scenario'), error = get('.tm-error');
+const options = get('.tm-options'), status = get('[data-catalog-status]');
+const cards = new Map(all('[data-pick]').map(button => [button.dataset.pick.toLowerCase(), button]));
+const actionLabels = { detect:'检查设备', download:'下载安装包', install:'安装客户端', configure:'配置密钥', verify:'验证连接' };
+let catalog, entries, platform, denied = false, busy = false;
+
+function show(view) {
+  all('[data-view]').forEach(el => { el.hidden = el.dataset.view !== view; });
+  all('[data-name]').forEach(el => { el.textContent = entries?.get(platform)?.displayName || ''; });
+  scenario.disabled = busy;
+}
+
+async function refresh() {
+  platform = null;
+  key.value = '';
+  denied = false;
+  error.hidden = true;
+  get('[data-skill-version]').textContent = '浏览器模拟';
+  options.hidden = true;
+  get('[data-action=refresh]').hidden = true;
+  status.textContent = '正在读取安装信息…';
+  show('choose');
+  try {
+    catalog ??= await connectCatalog();
+    entries = await catalog.list();
+    options.replaceChildren();
+    const ordered = [...new Set([...cards.keys(), ...entries.keys()])];
+    for (const id of ordered) {
+      const entry = entries.get(id);
+      if (!entry) continue;
+      const button = (cards.get(id) || cards.get('codex')).cloneNode(true);
+      button.dataset.pick = id;
+      button.querySelector('strong').textContent = entry.displayName;
+      if (!cards.has(id)) button.querySelector('small').textContent = '';
+      options.append(button);
+    }
+    status.textContent = entries.size ? '' : '当前没有已发布的平台。';
+    options.hidden = !entries.size;
+    get('[data-action=refresh]').hidden = !!entries.size;
+  } catch (err) {
+    status.textContent = err.message;
+    get('[data-action=refresh]').hidden = false;
+  }
+}
+
+async function simulate(manifest) {
+  get('[data-skill-version]').textContent = '浏览器模拟 · ' + manifest.name + ' v' + manifest.version;
+  const phases = get('.tm-phases');
+  phases.replaceChildren();
+  const rows = manifest.steps.map((step, i) => {
+    const row = document.createElement('li'), badge = document.createElement('b');
+    badge.textContent = String(i + 1);
+    row.append(badge, actionLabels[step]);
+    phases.append(row);
+    return row;
+  });
+  show('progress');
+  const pause = () => new Promise(resolve => setTimeout(resolve, 480));
+  for (const [i, step] of manifest.steps.entries()) {
+    rows[i].setAttribute('aria-current', 'step');
+    get('[data-live]').textContent = '正在模拟' + actionLabels[step] + '…';
+    await pause();
+    if (step === 'download' && scenario.value === 'network') {
+      get('[data-live]').textContent = '模拟线路受限，正在重试下载…';
+      await pause();
+    }
+    rows[i].removeAttribute('aria-current');
+    rows[i].firstChild.textContent = '✓';
+  }
+  show('ready');
+}
+
+root.addEventListener('click', event => {
+  const button = event.target.closest('button');
+  if (!button || busy) return;
+  if (button.dataset.pick) {
+    platform = button.dataset.pick; denied = false; error.hidden = true;
+    show('key'); key.focus();
+  }
+  switch (button.dataset.action) {
+    case 'refresh': case 'home': refresh(); break;
+    case 'sample': key.value = 'demo-token-matrix-key'; error.hidden = true; break;
+    case 'launch': show('launch'); break;
+  }
+});
+get('.tm-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (busy) return;
+  if (!key.value.trim() || (scenario.value === 'denied' && !denied)) {
+    denied = !!key.value.trim();
+    error.textContent = denied ? '模拟密钥无权限，请换用示例密钥再试。' : '请先点击“粘贴示例”。';
+    key.value = ''; error.hidden = false; key.focus(); return;
+  }
+  const submit = get('.tm-form button[type=submit]');
+  busy = true; submit.disabled = true; scenario.disabled = true; error.hidden = true;
+  key.value = '';  // 模拟凭据只用于本地表单，不传入 Skill 请求。
+  try {
+    const current = await catalog.list();
+    if (!current.has(platform)) throw new Error('此平台已下架，请重选平台。');
+    const manifest = await catalog.load(current.get(platform));
+    entries = current;
+    await simulate(manifest);
+  } catch (err) {
+    error.textContent = err.message; error.hidden = false;
+  } finally {
+    busy = false; submit.disabled = false; scenario.disabled = false;
+  }
+});
+scenario.addEventListener('change', () => {
+  denied = false; error.hidden = true;
+  if (!get('[data-view=ready]').hidden || !get('[data-view=launch]').hidden) refresh();
+});
+refresh();
+</script>
+</body></html>
