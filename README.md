@@ -52,14 +52,14 @@ npm run tauri build
 | macOS | Intel、Apple Silicon | 磁盘映像（`.dmg`） |
 | Linux | x64、ARM64 | Debian 包（`.deb`，在 Ubuntu 24.04 上构建） |
 
-要发布带自动安装向导的正式版本，先按 [Skill 发布说明](skills/README.md) 部署签名索引，再到仓库的 **Settings → Secrets and variables → Actions → Variables** 设置两个变量。
+手动打包和标签发布默认使用随包 Skill，安装向导可以直接读取平台清单。要让已安装的应用从服务器更新 Skill，先按 [Skill 发布说明](skills/README.md) 部署签名索引，再到仓库的 **Settings → Secrets and variables → Actions → Variables** 设置两个变量。
 
 | 仓库变量 | 填写内容 |
 | --- | --- |
 | `SKILL_INDEX_URL` | 已部署的 `index.json` 的完整 HTTPS 地址 |
 | `SKILL_PUBLIC_KEY_PEM` | 签署该索引的 Ed25519 密钥对的公钥，粘贴完整的多行 PEM |
 
-手动试装可以留空这两个变量，此时应用可启动，自动安装向导不可用。工作流未配置 Windows 代码签名或 Apple 开发者签名与公证，系统可能显示发布者提示。
+两个变量都留空即使用随包版本。只填一项、填写变量名作为占位值或公钥格式错误会导致打包失败。工作流未配置 Windows 代码签名或 Apple 开发者签名与公证，系统可能显示发布者提示。
 
 将项目推送到 GitHub 后，给待发布的提交打标签并推送。标签为 `v` 加上 `src-tauri/tauri.conf.json` 中的版本号。以当前版本为例：
 
@@ -98,7 +98,7 @@ package.json 中通过 overrides 将 OpenSpec 的间接依赖 cross-spawn 固定
 
 运行 `npm run tauri dev` 默认直接读取仓库的 `skills/setup-*/manifest.json` 和 `SKILL.md`。无需设置发布变量或另启预览服务器。修改文件后刷新桌面页面即可重新加载。三个清单已配置 Codex CLI、Claude Code 和 Gemini CLI 的官方制品地址及 SHA-256，覆盖 Windows、macOS、Linux 的 x64 和 arm64。
 
-联调服务器或构建发布包时，设置 `SKILL_INDEX_URL`（HTTPS 索引）和 `SKILL_PUBLIC_KEY_FILE`（发布公钥 PEM 路径），再启动或构建桌面端。发布包只接受签名源。详见 [Skill 发布说明](skills/README.md)。
+本机开发或打包需要启用服务器来源时，设置 `SKILL_INDEX_URL`（HTTPS 索引）和 `SKILL_PUBLIC_KEY_FILE`（发布公钥 PEM 路径），再启动或构建桌面端。服务器目录和包分别校验签名及内容摘要。详见 [Skill 发布说明](skills/README.md)。
 
 桌面开发和打包会先运行 `npm run pi:prepare`，按系统和架构获取 Pi v1.7.0 的官方压缩包，校验固定 SHA-256 后将可执行程序及资源放入应用。构建机可用 `PI_ARCHIVE_FILE` 指定已下载的同版本压缩包。Windows、macOS、Linux 各自在目标系统构建，支持 x64 和 arm64。
 
