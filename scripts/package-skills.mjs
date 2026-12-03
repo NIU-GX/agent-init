@@ -51,7 +51,7 @@ function validateArtifact(artifact) {
 
 export function validateManifest(manifest, directory) {
   fields(manifest, ['schemaVersion', 'name', 'version', 'platform', 'displayName', 'steps', 'targets']);
-  requireValue(manifest.schemaVersion === 1, '不支持的清单版本');
+  requireValue([1, 2].includes(manifest.schemaVersion), '不支持的清单版本');
   requireValue(matches(manifest.platform, id) && manifest.name === 'setup-' + manifest.platform && directory === manifest.name, 'Skill、目录及平台标识不匹配');
   requireValue(matches(manifest.version, version), '需要三段式 Skill 版本');
   requireValue(typeof manifest.displayName === 'string' && manifest.displayName.trim() !== '', '缺少展示名称');
@@ -61,7 +61,7 @@ export function validateManifest(manifest, directory) {
 
   const seen = new Set();
   for (const target of manifest.targets) {
-    fields(target, ['os', 'arch', 'kind', 'product', 'version', 'adapter', 'connection', 'artifact'], ['runtimes']);
+    fields(target, ['os', 'arch', 'kind', 'product', 'version', 'adapter', 'connection'], ['artifact', 'runtimes', 'lifecycle']);
     requireValue(['windows', 'macos', 'linux'].includes(target.os) && ['x64', 'arm64'].includes(target.arch), '不支持的系统或架构');
     const pair = target.os + '/' + target.arch;
     requireValue(!seen.has(pair), '同一系统与架构重复绑定 ' + pair);
@@ -69,6 +69,32 @@ export function validateManifest(manifest, directory) {
     requireValue(['cli', 'desktop'].includes(target.kind) && matches(target.product, id), '目标产品或形态无效');
     requireValue(matches(target.version, /^[0-9][a-zA-Z0-9._+-]*$/), '必须指定产品版本');
     requireValue(matches(target.adapter, id) && target.adapter.startsWith(manifest.platform + '-' + target.kind + '-'), '适配器必须属于目标平台和形态');
+    if (target.lifecycle !== undefined) {
+      const { minimum, maximum, channels, desktop } = target.lifecycle;
+      fields(target.lifecycle, ['minimum', 'maximum', 'channels'], ['desktop']);
+      const parts = value => value.split('.').map(BigInt);
+      const less = (a, b) => {
+        const right = parts(b);
+        const left = parts(a);
+        const i = left.findIndex((n, i) => n !== right[i]);
+        return i >= 0 && left[i] < right[i];
+      };
+      requireValue([minimum, maximum, target.version].every(v => matches(v, version)) &&
+        !less(target.version, minimum) && !less(maximum, target.version), '发布版本须位于兼容范围内');
+      const allowed = target.kind === 'desktop' ? { windows: ['winget', 'msstore'], macos: ['homebrew'], linux: ['flatpak'] }[target.os]
+        : ['managed', 'npm', ...(target.product === 'claude-code' ? ['native'] : [])];
+      requireValue(Array.isArray(channels) && channels.length && new Set(channels).size === channels.length &&
+        channels.every(c => allowed.includes(c)) && (target.kind !== 'desktop' || channels.length === 1), '安装渠道与发布目标不匹配');
+      requireValue((target.kind === 'desktop') === (desktop !== undefined), '桌面目标需要应用标识');
+      if (desktop !== undefined) {
+        fields(desktop, ['package', 'publisher', 'application', 'executable'], ['configDirectory']);
+        if (desktop.configDirectory !== undefined) requireValue(desktop.configDirectory.startsWith('.') && matches(desktop.configDirectory.slice(1), id), '桌面配置目录必须是用户目录下的单个产品目录');
+        requireValue([desktop.package, desktop.application, desktop.executable].every(v =>
+          matches(v, /^[A-Za-z0-9][A-Za-z0-9._ -]{0,159}$/) && !v.includes('..')) &&
+          typeof desktop.publisher === 'string' && desktop.publisher.trim() && desktop.publisher.length <= 512 &&
+          !/[\x00-\x1f]/.test(desktop.publisher), '桌面产品标识无效');
+      }
+    }
     fields(target.connection, ['baseUrl', 'protocol'], ['fallbackProtocols']);
     if (target.connection.fallbackProtocols !== undefined) {
       const routes = target.connection.fallbackProtocols;
@@ -79,7 +105,7 @@ export function validateManifest(manifest, directory) {
     const gateway = httpsUrl(target.connection.baseUrl);
     requireValue(gateway.origin === 'https://token-matrix.com' && !gateway.search, '模型网关必须使用 Token Matrix 固定源');
     requireValue(matches(target.connection.protocol, id), '需要协议标识，由宿主适配器核验支持范围');
-    validateArtifact(target.artifact);
+    if (target.artifact || target.kind !== 'desktop' || !target.lifecycle) validateArtifact(target.artifact);
     if (target.runtimes !== undefined) {
       requireValue(Array.isArray(target.runtimes), 'runtimes 应为数组');
       for (const runtime of target.runtimes) {
@@ -117,6 +143,12 @@ export async function readBundles(root = sourceRoot) {
 export function createSkillIndex(bundles, { revision, minHostVersion, privateKey }) {
   requireValue(Number.isSafeInteger(revision) && revision > 0, '修订号必须为正整数');
   requireValue(matches(minHostVersion, version), '缺少最低兼容宿主版本');
+  if (bundles.some(({ manifest }) => manifest.schemaVersion === 2 || manifest.targets.some(target => target.lifecycle))) {
+    const [major, minor, patch] = minHostVersion.split('.').map(BigInt);
+    const usesProtocolRecovery = bundles.some(({manifest}) => manifest.targets.some(target => target.connection.fallbackProtocols?.length));
+    const required = usesProtocolRecovery ? 4n : bundles.some(({manifest}) => manifest.schemaVersion === 2) ? 3n : 2n;
+    requireValue(major > 0n || minor > 1n || (minor === 1n && patch >= required), '此 Skill 需要宿主 0.1.' + required + ' 或更高版本');
+  }
   const key = createPrivateKey(privateKey);
   requireValue(key.asymmetricKeyType === 'ed25519', '发布密钥必须为 Ed25519 私钥');
   const entries = bundles.map(({ manifest, sha256 }) => ({

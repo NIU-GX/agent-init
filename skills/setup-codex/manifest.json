@@ -1,7 +1,7 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "name": "setup-codex",
-  "version": "1.6.0",
+  "version": "2.0.0",
   "platform": "codex",
   "displayName": "Codex",
   "steps": [
@@ -35,6 +35,14 @@
           "operation": "extractExecutable",
           "member": "codex-x86_64-pc-windows-msvc.exe"
         }
+      },
+      "lifecycle": {
+        "minimum": "0.173.0",
+        "maximum": "0.173.0",
+        "channels": [
+          "npm",
+          "managed"
+        ]
       }
     },
     {
@@ -60,6 +68,14 @@
           "operation": "extractExecutable",
           "member": "codex-aarch64-pc-windows-msvc.exe"
         }
+      },
+      "lifecycle": {
+        "minimum": "0.173.0",
+        "maximum": "0.173.0",
+        "channels": [
+          "npm",
+          "managed"
+        ]
       }
     },
     {
@@ -85,6 +101,14 @@
           "operation": "extractExecutable",
           "member": "codex-x86_64-apple-darwin"
         }
+      },
+      "lifecycle": {
+        "minimum": "0.173.0",
+        "maximum": "0.173.0",
+        "channels": [
+          "npm",
+          "managed"
+        ]
       }
     },
     {
@@ -110,6 +134,14 @@
           "operation": "extractExecutable",
           "member": "codex-aarch64-apple-darwin"
         }
+      },
+      "lifecycle": {
+        "minimum": "0.173.0",
+        "maximum": "0.173.0",
+        "channels": [
+          "npm",
+          "managed"
+        ]
       }
     },
     {
@@ -135,6 +167,14 @@
           "operation": "extractExecutable",
           "member": "codex-x86_64-unknown-linux-musl"
         }
+      },
+      "lifecycle": {
+        "minimum": "0.173.0",
+        "maximum": "0.173.0",
+        "channels": [
+          "npm",
+          "managed"
+        ]
       }
     },
     {
@@ -160,6 +200,14 @@
           "operation": "extractExecutable",
           "member": "codex-aarch64-unknown-linux-musl"
         }
+      },
+      "lifecycle": {
+        "minimum": "0.173.0",
+        "maximum": "0.173.0",
+        "channels": [
+          "npm",
+          "managed"
+        ]
       }
     }
   ]

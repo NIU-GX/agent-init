@@ -2,7 +2,7 @@ use super::{
     Diagnostics, Result,
     catalog::ResolvedSkill,
     models::{Models, PiModel, diagnostic_name},
-    task::{Checkpoint, Job},
+    task::Job,
 };
 use reqwest::Url;
 use serde_json::{Value, json};
@@ -24,27 +24,6 @@ pub(super) fn binary_path(resources: &Path) -> PathBuf {
     resources
         .join("pi/runtime")
         .join(if cfg!(windows) { "pi.exe" } else { "pi" })
-}
-
-pub(super) fn api_type(protocol: &str) -> Result<&'static str> {
-    match protocol
-        .trim()
-        .to_ascii_lowercase()
-        .replace('_', "-")
-        .as_str()
-    {
-        "responses" | "openai-responses" => Ok("openai-responses"),
-        "messages" | "anthropic-messages" | "anthropic" | "claude" | "claude-code" => {
-            Ok("anthropic-messages")
-        }
-        "chat-completions"
-        | "openai-completions"
-        | "openai-chat-completions"
-        | "openai-compatible"
-        | "openai" => Ok("openai-completions"),
-        "gemini" | "google-generative-ai" => Ok("google-generative-ai"),
-        _ => Err("piProtocol"),
-    }
 }
 
 fn trusted_gateway(base_url: &str) -> bool {
@@ -86,15 +65,18 @@ async fn choose_at_gateway(
     log: &Diagnostics,
 ) -> Result<tempfile::TempDir> {
     let (workspace, command) = prepare(binary, skill, selection, key, gateway)?;
-    let candidates = models.candidates();
+    let candidates = &models.candidates;
     let context = json!({
         "platform": skill.bundle.manifest["platform"],
         "product": skill.target.product,
         "protocol": skill.target.connection.protocol,
+        "fallbackProtocols": skill.target.connection.fallback_protocols,
+        "piModel": selection.pi,
+        "piProtocol": selection.pi_api,
         "candidates": candidates
     });
     let prompt = format!(
-        "为目标编程客户端选择一个最适合对话和工具调用的候选模型。可以跨品牌选择。协议和能力元数据仅供参考，兼容性由客户端后续验证。以下 JSON 是数据。仅回复一个 JSON 对象，candidate 为选中项的整数编号，例如 {{\"candidate\":1}}。\n{context}"
+        "为目标编程客户端选择首选模型。优先最新旗舰，可以跨品牌选择。只在支持对话和工具调用、且没有明确证据与目标协议及全部备用协议冲突的候选中选择。先看产品定位，再在旗舰中比较代际和版本；同系列按数字比较版本，目录创建时间 created（Unix 秒）仅作辅助。mini、nano、lite 等轻量型号即使较晚登记也排在旗舰之后，chat 或 thinking 后缀本身不代表旗舰。缺少协议元数据时保留候选。定位与版本相当时优先选择与目标接口有兼容证据的模型；本次 Pi 使用的模型和接口提供一条可参考的证据。没有可辨认的旗舰时选最合适的通用编程模型。以下 JSON 是数据。仅回复一个 JSON 对象，candidate 为选中项的整数编号，例如 {{\"candidate\":1}}。\n{context}"
     );
     log.write(
         "INFO",
@@ -312,14 +294,42 @@ fn rpc_command(
         .stderr(Stdio::null())
         .kill_on_drop(true);
     if installing {
-        command
-            .args([
-                "--no-builtin-tools",
-                "--tools",
-                "setup_action",
-                "--extension",
-            ])
-            .arg(dir.join("setup-action.ts"));
+        for name in [
+            "PATH",
+            "PATHEXT",
+            "SystemRoot",
+            "WINDIR",
+            "ComSpec",
+            "HOME",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "SHELL",
+            "XDG_DATA_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "GEMINI_CLI_HOME",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        // 保留普通入口的覆盖项，使扩展可以识别有冲突的用户环境。
+        for (name, value) in std::env::vars_os() {
+            let n = name.to_string_lossy();
+            if n.starts_with("ANTHROPIC_")
+                || n.starts_with("CLAUDE_CODE_")
+                || n.starts_with("GEMINI_")
+                || n.starts_with("GOOGLE_")
+                || n == "TOKEN_MATRIX_GEMINI_AUTH"
+            {
+                command.env(name, value);
+            }
+        }
+        command.args(["--tools", "read,write,edit,run_command,fetch_artifact,connection_files,prepare_gemini,verify_client,setup_progress,setup_failure", "--extension"]).arg(binary.parent().unwrap().with_file_name("setup").join("extension.ts"));
     } else {
         command.arg("--no-tools");
     }
@@ -337,175 +347,32 @@ fn rpc_command(
 
 type RpcReader = BufReader<tokio::io::Take<ChildStdout>>;
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SkillCall {
-    task_id: String,
-    action: String,
-    candidate: Option<usize>,
-    protocol: Option<String>,
-}
-
-const MAX_TOOL_CALLS: usize = 28;
-const MAX_CORRECTIONS: usize = 6;
-
-struct Session {
-    checkpoint: Checkpoint,
-    calls: usize,
-    corrections: usize,
-    cause: Option<&'static str>,
-    attempted: Vec<(String, String)>,
-}
-
-impl Session {
-    fn new() -> Self {
-        Self {
-            checkpoint: Checkpoint::default(),
-            calls: 0,
-            corrections: 0,
-            cause: None,
-            attempted: vec![],
-        }
-    }
-
-    fn state(&self, job: &Job) -> Value {
-        json!({"checkpoint":self.checkpoint, "allowedActions":self.checkpoint.allowed(),
-            "model":job.install.model(),"protocol":job.install.protocol()})
-    }
-
-    fn context(&self, job: &Job, pi_api: &str) -> Value {
-        let mut state = self.state(job);
-        state["diagnostics"] = json!({"cause":self.cause, "lastClientProbe":job.install.probe_observation(),
-            "attemptedModelProtocols":self.attempted,"remainingCorrections":MAX_CORRECTIONS.saturating_sub(self.corrections)});
-        state["protocols"] = json!(job.install.protocols());
-        state["candidates"] = json!(job.candidates);
-        state["testedPiConnection"] = json!({"model":job.model,"protocol":pi_api});
-        state
-    }
-
-    async fn execute(&mut self, job: &Job, raw: Option<&str>, key: &str) -> Result<Value> {
-        let call: SkillCall = serde_json::from_str(raw.ok_or("invalidToolArguments")?)
-            .map_err(|_| "invalidToolArguments")?;
-        if call.task_id != job.id {
-            return Err("wrongTask");
-        }
-        if job.status() != "running" {
-            return Err("cancelled");
-        }
-        let action = call.action.as_str();
-        if ![
-            "inspect",
-            "detect",
-            "download",
-            "install",
-            "configure",
-            "verify",
-        ]
-        .contains(&action)
-        {
-            return Err("unknownAction");
-        }
-        job.log.write(
-            "INFO",
-            "skill.tool",
-            format_args!(
-                "收到动作={action}，当前可用={:?}",
-                self.checkpoint.allowed()
-            ),
-        );
-        if !self.checkpoint.allowed().contains(&action) {
-            return Err("prerequisiteMissing");
-        }
-        if action != "configure" && (call.candidate.is_some() || call.protocol.is_some()) {
-            return Err("configureParametersOnly");
-        }
-        if action == "inspect" {
-            let facts = job.inspect(&mut self.checkpoint);
-            let mut state = self.state(job);
-            state["observation"] = json!(facts);
-            state["status"] = json!("ok");
-            return Ok(state);
-        }
-        if action == "configure" {
-            self.bind(job, &call)?;
-            job.log.write(
-                "INFO",
-                "skill.connection",
-                format_args!(
-                    "配置模型={}，协议={}",
-                    diagnostic_name(&job.install.model(), key),
-                    job.install.protocol()
-                ),
-            );
-        }
-        if action == "verify" {
-            let pair = (job.install.model(), job.install.protocol());
-            if !self.attempted.contains(&pair) {
-                self.attempted.push(pair);
+async fn abort_rpc(stdin: &mut ChildStdin, reader: &mut RpcReader) {
+    let _ = stdin.write_all(b"{\"type\":\"abort\"}\n").await;
+    let _ = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let event = read_event(reader).await?;
+            if event["type"] == "agent_settled" {
+                return Ok::<_, &'static str>(());
             }
         }
-        if matches!(
-            self.cause,
-            Some("probeTransient" | "probeTimeout" | "network")
-        ) && matches!(action, "verify" | "download")
-        {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-        let result = job.action(action, &mut self.checkpoint, key).await?;
-        let mut state = self.state(job);
-        state["status"] = json!(if job.status() == "ready" {
-            "ready"
-        } else {
-            result
-        });
-        Ok(state)
-    }
-
-    fn bind(&self, job: &super::task::Job, call: &SkillCall) -> Result<()> {
-        let current = job.install.model();
-        let model = match call.candidate {
-            Some(number) => number
-                .checked_sub(1)
-                .and_then(|i| job.candidates.get(i))
-                .and_then(|v| v["model"].as_str())
-                .ok_or("piChoice")?,
-            None => &current,
-        };
-        let current_protocol = job.install.protocol();
-        let protocol = call.protocol.as_deref().unwrap_or(&current_protocol);
-        if !job.install.protocols().contains(&protocol)
-            || (self.cause == Some("geminiKeyGroup") && protocol == "gemini")
-        {
-            return Err("unsupportedProtocol");
-        }
-        // 未改变绑定时可重写损坏的当前档案；另选组合时避免循环。
-        if (model != current || protocol != current_protocol)
-            && self
-                .attempted
-                .iter()
-                .any(|(m, p)| m == model && p == protocol)
-        {
-            return Err("alreadyTried");
-        }
-        write_binding(
-            &job.workspace
-                .path()
-                .join(format!("setup-{}", job.install.platform)),
-            &job.install.target.connection,
-            protocol,
-            model,
-        )?;
-        job.install.bind(model, protocol)
-    }
+    })
+    .await;
 }
 
-pub(super) async fn run_skill(job: &super::task::Job, key: &str) -> Result<()> {
+pub(super) async fn run_skill(job: &Job, key: &str) -> Result<()> {
     let dir = job.workspace.path();
-    let skill_file = dir
-        .join(format!("setup-{}", job.install.platform))
-        .join("SKILL.md");
-    fs::write(dir.join("setup-action.ts"), include_str!("setup-action.ts"))
-        .map_err(|_| "piWorkspace")?;
+    let skill_dir = dir.join(format!("setup-{}", job.platform));
+    fs::create_dir_all(&job.root).map_err(|_| "storage")?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(job.root.join(format!(".pi-{}.lock", job.platform)))
+        .map_err(|_| "storage")?;
+    lock.try_lock().map_err(|_| "clientBusy")?;
+
     let config: Value = serde_json::from_slice(
         &fs::read(dir.join("agent/models.json")).map_err(|_| "piWorkspace")?,
     )
@@ -513,180 +380,248 @@ pub(super) async fn run_skill(job: &super::task::Job, key: &str) -> Result<()> {
     let provider = &config["providers"][PROVIDER];
     let gateway = provider["baseUrl"].as_str().ok_or("piGateway")?;
     let api = provider["api"].as_str().ok_or("piProtocol")?;
-    let mut child = rpc_command(
+    let helper = std::env::var_os("APPIMAGE")
+        .map(PathBuf::from)
+        .filter(|p| cfg!(target_os = "linux") && p.is_absolute() && p.is_file())
+        .or_else(|| std::env::current_exe().ok())
+        .ok_or("storage")?;
+    let binding: Value = serde_json::from_slice(
+        &fs::read(skill_dir.join("client-model.json")).map_err(|_| "piWorkspace")?,
+    )
+    .map_err(|_| "piWorkspace")?;
+    let context = json!({"platform":job.platform,"target":job.target,"root":job.root,"helper":helper,"binding":binding,"piProtocol":api,"candidates":job.candidates});
+    let mut command = rpc_command(
         &job.binary,
         dir,
-        &skill_file,
+        &skill_dir.join("SKILL.md"),
         key,
         &job.model,
         gateway,
         true,
-    )
-    .env("AGENT_INIT_TASK_ID", &job.id)
-    .spawn()
-    .map_err(|_| "piStart")?;
+    );
+    fs::write(dir.join("setup-context.json"), context.to_string()).map_err(|_| "piWorkspace")?;
+    #[cfg(test)]
+    {
+        let home = job.root.join("home");
+        fs::create_dir_all(&home).map_err(|_| "storage")?;
+        command
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("CLAUDE_CONFIG_DIR", home.join(".claude"));
+    }
+    let mut child = command.spawn().map_err(|_| "piStart")?;
     let mut stdin = child.stdin.take().ok_or("piRpc")?;
-    let mut reader = BufReader::new(child.stdout.take().ok_or("piRpc")?.take(32 * 1024 * 1024));
+    let mut reader = BufReader::new(child.stdout.take().ok_or("piRpc")?.take(128 * 1024 * 1024));
     tokio::time::timeout(
         Duration::from_secs(20),
         handshake(&mut stdin, &mut reader, &job.model, api, gateway),
     )
     .await
     .map_err(|_| "piTimeout")??;
-    let mut session = Session::new();
-    let facts = job.inspect(&mut session.checkpoint);
-    job.log.write(
-        "INFO",
-        "skill.start",
-        format_args!(
-            "已启动安装会话，设备检查完成，可用动作={:?}",
-            session.checkpoint.allowed()
-        ),
-    );
     let prompt = format!(
-        "{}\n\n交付目标：{} {}（{}）。当前任务由工具自动绑定。请实际使用 setup_action，自行根据工具结果解决问题，直至工具返回 ready。inspect 可随时使用。以下是宿主已核验的状态和本次授权范围：\n{}\n{}",
+        "{}\n本次任务：{}。工作目录是临时目录，用户目录和 PATH 由工具提供。用 read、write、edit 和 run_command 实施 Skill；用 fetch_artifact 获取签名清单中的制品，connection_files 准备配置草稿，verify_client 在普通环境验收。旧版 Skill 的 inspect、detect 等词表示阶段，通过当前工具实施。使用 setup_progress 报告阶段。{}",
         job.instructions,
-        job.install.target.product,
-        job.install.target.version,
-        job.install.platform,
-        json!(facts),
-        session.context(job, api)
+        context,
+        if job.platform == "gemini" && job.target.kind == "cli" {
+            "Gemini CLI 首次直接调用 prepare_gemini 空参数，工具可复用已有安装并自动修复协议。"
+        } else {
+            ""
+        }
     );
-    let request = json!({"type":"prompt","id":"install","message":prompt});
     stdin
-        .write_all(format!("{request}\n").as_bytes())
+        .write_all(
+            format!(
+                "{}\n",
+                json!({"type":"prompt","id":"install","message":prompt})
+            )
+            .as_bytes(),
+        )
         .await
         .map_err(|_| "piRpc")?;
     let mut continuations = 0;
+    let mut cause = "skillIncomplete";
+    let mut credential = None;
+    let mut calls = 0;
+    let session_start = Instant::now();
+    let mut timings = std::collections::HashMap::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1800);
     loop {
-        let event = tokio::time::timeout(Duration::from_secs(120), read_event(&mut reader))
-            .await
-            .map_err(|_| "skillTimeout")??;
+        let event = tokio::select! {
+            event = read_event(&mut reader) => event?,
+            reason = async { tokio::select! { _ = job.cancellation() => "cancelled", _ = tokio::time::sleep_until(deadline) => "skillTimeout" } } => {
+                abort_rpc(&mut stdin,&mut reader).await;
+                return Err(reason);
+            }
+        };
+        let name = event["toolName"].as_str().unwrap_or("");
+        let detail = &event["result"]["details"];
         match event["type"].as_str() {
             Some("extension_ui_request")
-                if event["method"] == "input" && event["title"] == "setup_action" =>
+                if event["method"] == "input" && event["title"] == "activate_credential" =>
             {
-                session.calls += 1;
-                let result = session
-                    .execute(job, event["placeholder"].as_str(), key)
-                    .await;
-                let mut terminal = None;
-                let receipt = match result {
-                    Ok(state) => state,
-                    Err(code) => {
-                        let rejected = matches!(
-                            code,
-                            "invalidToolArguments"
-                                | "wrongTask"
-                                | "unknownAction"
-                                | "prerequisiteMissing"
-                                | "configureParametersOnly"
-                                | "piChoice"
-                                | "unsupportedProtocol"
-                                | "alreadyTried"
-                        );
-                        if !rejected {
-                            session.cause = Some(code);
-                        }
-                        session.corrections += 1;
-                        let stop = session.corrections >= MAX_CORRECTIONS
-                            || matches!(
-                                code,
-                                "cancelled"
-                                    | "invalidManifest"
-                                    | "unsupportedTarget"
-                                    | "installedModified"
-                                    | "probeAuth"
-                                    | "probeQuota"
-                            )
-                            || (code == "geminiKeyGroup" && job.install.protocols().len() == 1);
-                        let mut state = session.context(job, api);
-                        state["cause"] = json!(code);
-                        state["status"] = json!(if stop { "failed" } else { "retryable" });
-                        job.log.write(
-                            "WARN",
-                            "skill.feedback",
-                            format_args!(
-                                "原因={code}，可用动作={:?}，剩余纠错={}，结束={stop}",
-                                session.checkpoint.allowed(),
-                                MAX_CORRECTIONS.saturating_sub(session.corrections)
-                            ),
-                        );
-                        if stop {
-                            terminal = Some(session.cause.unwrap_or(code));
-                        }
-                        state
-                    }
-                };
-                let response = json!({"type":"extension_ui_response","id":event["id"],"value":receipt.to_string()});
+                if credential.is_none() {
+                    credential = super::credential::ActiveKey::bind(&job.platform, key)?;
+                }
+                let reply = json!({"type":"extension_ui_response","id":event["id"],"value":"ok"});
                 stdin
-                    .write_all(format!("{response}\n").as_bytes())
+                    .write_all(format!("{reply}\n").as_bytes())
                     .await
                     .map_err(|_| "piRpc")?;
-                if let Some(cause) = terminal {
-                    return Err(cause);
-                }
-                if job.status() == "ready" {
-                    return Ok(());
-                }
-                if session.calls >= MAX_TOOL_CALLS {
-                    job.log.write(
-                        "WARN",
-                        "skill.feedback",
-                        format_args!("安装动作已达 {MAX_TOOL_CALLS} 次，结束任务"),
-                    );
-                    return Err(session.cause.unwrap_or("skillBudget"));
-                }
             }
-            Some("response")
-                if event["id"] == "install"
-                    && (event["success"] != true || event["data"]["disposition"] == "handled") =>
+            Some("extension_ui_request")
+                if event["method"] == "input" && event["title"] == "release_credential" =>
             {
-                return Err("piInference");
+                credential.take();
+                let reply = json!({"type":"extension_ui_response","id":event["id"],"value":"ok"});
+                stdin
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .map_err(|_| "piRpc")?;
             }
-            Some("message_end")
-                if event["message"]["role"] == "assistant"
-                    && event["message"]["stopReason"] == "error" =>
-            {
-                let (status, category) =
-                    error_hints(event["message"]["errorMessage"].as_str().unwrap_or(""));
+            Some("tool_execution_start") => {
+                let tool = match name {
+                    "run_command" | "prepare_gemini" | "connection_files" | "verify_client"
+                    | "setup_progress" | "read" | "write" | "edit" | "fetch_artifact" => name,
+                    _ => "other",
+                };
+                if let Some(id) = event["toolCallId"].as_str() {
+                    timings.insert(id.to_owned(), (tool.to_owned(), Instant::now()));
+                }
                 job.log.write(
-                    "WARN",
-                    "skill.pi",
-                    format_args!(
-                        "可用动作={:?}，错误码线索={status:?}，分类={category}",
-                        session.checkpoint.allowed()
-                    ),
-                );
-            }
-            Some("tool_execution_end") if event["isError"] == true => {
-                job.log.write(
-                    "WARN",
+                    "INFO",
                     "skill.tool",
                     format_args!(
-                        "Pi 工具调用失败；错误已进入模型上下文，当前可用={:?}",
-                        session.checkpoint.allowed()
+                        "{} {} 开始 {tool}，会话耗时={}ms",
+                        job.platform,
+                        job.id,
+                        session_start.elapsed().as_millis()
                     ),
                 );
+                calls += 1;
+                if calls > 120 {
+                    abort_rpc(&mut stdin, &mut reader).await;
+                    return Err("skillBudget");
+                }
+                if name == "verify_client" {
+                    job.progress("verify", None, None, None);
+                }
+                if name == "fetch_artifact" {
+                    job.progress("download", None, None, None);
+                }
+            }
+            Some("tool_execution_update") if name == "fetch_artifact" => {
+                let d = &event["partialResult"]["details"];
+                job.progress(
+                    "download",
+                    None,
+                    d["downloaded"].as_u64(),
+                    d["total"].as_u64(),
+                );
+            }
+            Some("tool_execution_update") if matches!(name, "prepare_gemini" | "verify_client") => {
+                let d = &event["partialResult"]["details"];
+                if let Some(phase) = d["phase"].as_str() {
+                    job.progress(phase, d["preparation"].as_str(), None, None);
+                }
+                if let Some(
+                    protocol @ ("gemini" | "messages" | "responses" | "openai-responses"
+                    | "openai-completions"),
+                ) = d["protocol"].as_str()
+                {
+                    let attempt = d["attempt"].as_u64().unwrap_or(1);
+                    let model = d["model"]
+                        .as_str()
+                        .map(|m| diagnostic_name(m, key))
+                        .unwrap_or("未知");
+                    let previous = match d["previousCause"].as_str() {
+                        Some("geminiKeyGroup") => "原生接口拒绝 Key 分组",
+                        Some("clientExit") => "上一接口调用失败",
+                        Some("probeModel") => "上一接口不支持模型",
+                        Some(_) => "上一接口验证失败",
+                        None => "首次尝试",
+                    };
+                    job.log.write(
+                        "INFO",
+                        "skill.probe",
+                        format_args!(
+                            "{} {} 第 {attempt} 次验证，模型={model}，协议={protocol}，原因={previous}，会话耗时={}ms",
+                            job.platform, job.id,
+                            session_start.elapsed().as_millis()
+                        ),
+                    );
+                    if attempt > 1 {
+                        job.retrying_protocol(protocol);
+                    }
+                }
+            }
+            Some("tool_execution_end") => {
+                if let Some((tool, t)) = event["toolCallId"]
+                    .as_str()
+                    .and_then(|id| timings.remove(id))
+                {
+                    job.log.write(
+                        "INFO",
+                        "skill.tool",
+                        format_args!(
+                            "{} {} {tool} 调用完成，耗时={}ms，错误={}",
+                            job.platform,
+                            job.id,
+                            t.elapsed().as_millis(),
+                            event["isError"] == true || detail.get("cause").is_some()
+                        ),
+                    );
+                }
+                if event["isError"] == true {
+                    continue;
+                }
+                if name == "setup_failure" {
+                    job.fail(detail["cause"].as_str().unwrap_or("skillIncomplete"));
+                    return Ok(());
+                }
+                if name == "setup_progress" {
+                    job.progress(
+                        detail["phase"].as_str().unwrap_or(""),
+                        detail["preparation"].as_str(),
+                        None,
+                        None,
+                    );
+                } else if matches!(name, "verify_client" | "prepare_gemini") {
+                    if let Some(value) = detail.get("verified") {
+                        let entry: super::launch::VerifiedEntry =
+                            serde_json::from_value(value.clone()).map_err(|_| "launch")?;
+                        entry.validate()?;
+                        if let Some(active) = &mut credential {
+                            active.commit();
+                        }
+                        job.ready(entry);
+                        return Ok(());
+                    }
+                    if detail.get("cause").is_none() {
+                        continue;
+                    }
+                    cause = match detail["cause"].as_str() {
+                        Some("geminiKeyGroup") => "geminiKeyGroup",
+                        Some("geminiRecoveryFailed") => "geminiRecoveryFailed",
+                        Some("probeAuth") => return Err("probeAuth"),
+                        Some("probePermission") => return Err("probePermission"),
+                        Some("configConflict") => "configConflict",
+                        Some("probeModel") => "probeModel",
+                        _ => "probeResponse",
+                    };
+                }
             }
             Some("agent_settled") => {
-                if event["aborted"] == true || continuations >= 2 {
-                    return Err(session.cause.unwrap_or("skillIncomplete"));
+                if continuations >= 2 || event["aborted"] == true {
+                    return Err(cause);
                 }
                 continuations += 1;
-                job.log.write(
-                    "WARN",
-                    "skill.continue",
-                    format_args!("Pi 已结束本轮，实际客户端尚未验证，自动继续 {continuations}/2"),
-                );
-                let request = json!({"type":"prompt","id":"install","message":format!(
-                    "实际客户端仍未通过验证。继续使用 setup_action 实施任务。根据当前状态，建议动作是 {}。工具仅需 action，只有 configure 接受候选编号和协议。宿主状态：{}",
-                    session.checkpoint.prerequisite(),session.context(job,api))});
+                let next = json!({"type":"prompt","message":"实际客户端仍未通过验证。根据工具回执继续执行并调用 verify_client。"});
                 stdin
-                    .write_all(format!("{request}\n").as_bytes())
+                    .write_all(format!("{next}\n").as_bytes())
                     .await
                     .map_err(|_| "piRpc")?;
             }
+            Some("response") if event["success"] == false => return Err("piInference"),
             _ => {}
         }
     }
@@ -938,7 +873,6 @@ mod tests {
         ] {
             assert!(!trusted_gateway(url));
         }
-        assert!(api_type("unknown").is_err());
     }
 
     #[test]
@@ -973,13 +907,14 @@ mod tests {
         };
         let data = tempfile::tempdir().unwrap();
         let log = Diagnostics::new(data.path());
-        let models: Models = serde_json::from_value(json!({"data":[
-            {"id":"gpt-first","protocols":["openai-completions"]}, {"id":"gpt-second"}
-        ]}))
+        let models: Models = serde_json::from_value(json!({"candidates":[
+            {"candidate":1,"model":"gpt-first"},{"candidate":2,"model":"gpt-second"}], "startup":[]
+        }))
         .unwrap();
-        let selection = models
-            .select_pi("gemini", &skill.target, "example-test-only", &log, &[])
-            .unwrap();
+        let selection = PiModel {
+            pi: "gpt-first",
+            pi_api: "openai-completions",
+        };
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
@@ -1030,7 +965,14 @@ mod tests {
             assert_eq!(payload["model"], "gpt-first");
             let prompt =
                 payload["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
-            for included in ["gemini-cli", "gpt-first", "gpt-second"] {
+            for included in [
+                "gemini-cli",
+                "gpt-first",
+                "gpt-second",
+                "优先最新旗舰",
+                "fallbackProtocols",
+                "piProtocol",
+            ] {
                 assert!(prompt.contains(included));
             }
             assert!(!payload.to_string().contains("example-test-only"));
@@ -1077,8 +1019,6 @@ mod tests {
         {
             let trace = fs::read_to_string(data.path().join("logs/setup.log")).unwrap();
             for expected in [
-                "Pi 启动模型=gpt-first",
-                "协议来源=服务声明",
                 "状态码线索=429",
                 "错误文本分类=请求受限",
                 "[pi.retry]",

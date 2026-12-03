@@ -24,7 +24,7 @@ export async function connectCatalog() {
       const index = JSON.parse(new TextDecoder().decode(payload));
       const minimum = /^(\d+)\.(\d+)\.(\d+)$/.exec(index.minHostVersion || '');
       if (index.schemaVersion !== 1 || !minimum || +minimum[1] > 0 || +minimum[2] > 1 ||
-          (+minimum[2] === 1 && +minimum[3] > 0) || !Number.isSafeInteger(index.revision) ||
+          (+minimum[2] === 1 && +minimum[3] > 4) || !Number.isSafeInteger(index.revision) ||
           index.revision < Math.max(1, revision) || !Array.isArray(index.skills)) {
         throw new Error('此版本模拟器无法读取该安装目录。');
       }
@@ -42,7 +42,7 @@ export async function connectCatalog() {
       const bytes = await (await get(new URL(entry.path, indexUrl))).arrayBuffer();
       if (hex(await crypto.subtle.digest('SHA-256', bytes)) !== entry.sha256) throw new Error('Skill 内容校验失败，请重试。');
       const { manifest, instructions } = JSON.parse(new TextDecoder().decode(bytes));
-      if (manifest.schemaVersion !== 1 || manifest.platform !== entry.platform || manifest.name !== entry.name ||
+      if (![1,2].includes(manifest.schemaVersion) || manifest.platform !== entry.platform || manifest.name !== entry.name ||
           manifest.version !== entry.version || !Array.isArray(manifest.steps) || manifest.steps.length !== steps.length ||
           !steps.every((step, i) => manifest.steps[i] === step) || typeof instructions !== 'string' || !instructions.trim()) {
         throw new Error('此 Skill 与安装目录或模拟器不兼容。');

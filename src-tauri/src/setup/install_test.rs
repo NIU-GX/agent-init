@@ -4,7 +4,7 @@ use super::{
     install::Installation,
     models::PiModel,
     pi,
-    task::{Checkpoint, Job},
+    task::Job,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -38,9 +38,24 @@ async fn published_gemini_installs_and_verifies_in_a_fresh_directory() {
         root.path().join("profile"),
     )
     .unwrap();
-    install.download(&log).await.unwrap();
+    if let Some(dir) = std::env::var_os("AGENT_INIT_TEST_ARTIFACTS") {
+        let cache = root.path().join("artifacts");
+        fs::create_dir_all(&cache).unwrap();
+        for item in install
+            .target
+            .artifact
+            .iter()
+            .chain(install.target.runtimes.iter().map(|r| &r.artifact))
+        {
+            let source = std::path::Path::new(&dir).join(&item.sha256);
+            if source.is_file() {
+                fs::copy(source, cache.join(&item.sha256)).unwrap();
+            }
+        }
+    }
+    install.download(&log, &|_, _| {}).await.unwrap();
     install.install(&log).await.unwrap();
-    assert!(install.detected().unwrap());
+    assert!(install.detected().await.unwrap());
     install.configure().unwrap();
     let native_ok = gemini_gateway(&listener, "gemini", false);
     tokio::time::timeout(Duration::from_secs(45), async {
@@ -57,71 +72,35 @@ async fn published_gemini_installs_and_verifies_in_a_fresh_directory() {
         Err("unsupportedProtocol")
     );
 
-    // 同一安装任务经过真实 Pi RPC、真实 Gemini 400 和真实 Gemini 的备用协议调用。
-    let exe = std::env::current_exe().unwrap();
-    let binary = pi::binary_path(exe.parent().unwrap().parent().unwrap());
-    let pi_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let pi_url = format!("http://{}/v1", pi_listener.local_addr().unwrap());
-    let selection = PiModel {
-        pi: "gpt-fixture",
-        pi_api: "openai-completions",
-    };
-    let (ws, _) = pi::prepare(&binary, &skill, &selection, "fixture-local-only", &pi_url).unwrap();
-    let job = Job::new(
-        install,
-        ws,
-        selection.pi.into(),
-        binary,
-        skill.bundle.instructions,
-        vec![json!({"candidate":1,"model":"gpt-fixture"})],
-        Arc::new(log),
+    assert_eq!(install.protocols(), ["gemini"]);
+    assert_eq!(
+        install.bind("gpt-fixture", "openai-responses"),
+        Err("unsupportedProtocol")
     );
-    let decisions = serve_pi_steps(
-        &pi_listener,
-        &job,
-        &[
-            "detect",
-            "configure",
-            "verify",
-            "inspect",
-            "configure",
-            "verify",
-        ],
-        "geminiKeyGroup",
-        json!({"candidate":1,"protocol":"openai-completions"}),
-    );
-    let gateway = async {
-        gemini_gateway(&listener, "gemini", true).await;
-        gemini_gateway(&listener, "openai-completions", false).await;
-    };
-    tokio::time::timeout(Duration::from_secs(60), async {
-        tokio::join!(
-            async { pi::run_skill(&job, "fixture-local-only").await.unwrap() },
-            decisions,
-            gateway
-        );
-    })
-    .await
-    .unwrap();
-    assert_eq!(job.snapshot()["status"], "ready");
-    assert_eq!(job.install.protocol(), "openai-completions");
-    job.install.bind("gpt-fixture", "openai-responses").unwrap();
-    job.install.configure().unwrap();
+    install.configure().unwrap();
     tokio::time::timeout(Duration::from_secs(45), async {
         tokio::join!(
             async {
-                job.install
-                    .verify("fixture-local-only", &job.log)
-                    .await
-                    .unwrap()
+                assert_eq!(
+                    install.verify("fixture-local-only", &log).await,
+                    Err("geminiKeyGroup")
+                );
             },
-            gemini_gateway(&listener, "openai-responses", false)
+            gemini_gateway(&listener, "gemini", true)
         );
     })
     .await
     .unwrap();
+    install.remove_native_binding().await.unwrap();
+    let settings: Value =
+        serde_json::from_slice(&fs::read(install.profile.join(".gemini/settings.json")).unwrap())
+            .unwrap();
+    assert!(settings.pointer("/security/auth/selectedType").is_none());
+    assert!(
+        !fs::read_to_string(install.profile.join(".gemini/.env"))
+            .unwrap()
+            .contains("GOOGLE_GEMINI_BASE_URL")
+    );
 }
 
 #[cfg(all(dev, debug_assertions))]
@@ -196,17 +175,20 @@ async fn official_pi_executes_skill_tool_until_verified() {
         fn main(){
             let args:Vec<_>=std::env::args().collect();
             if args.iter().any(|s|s=="--version"){println!("2.1.1");return;}
-            if args.iter().any(|s|s=="old-model"){
+            assert!(std::env::var_os("TOKEN_MATRIX_API_KEY").is_none());
+            assert!(std::env::var_os("ANTHROPIC_AUTH_TOKEN").is_none());
+            assert!(!args.iter().any(|s|s=="--model"));
+            let config=std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".claude/settings.json");
+            let contents=std::fs::read_to_string(config).unwrap();
+            if contents.contains("old-model"){
                 eprintln!("fixture diagnostic stack");
                 eprintln!("{}",r#"{"error":{"code":400,"message":"model_not_found example-test-only"}}"#);
                 std::process::exit(1);
             }
-            assert!(args.iter().any(|s|s=="gpt-target"));
-            assert_eq!(std::env::var("ANTHROPIC_AUTH_TOKEN").unwrap(),"example-test-only");
-            assert_eq!(std::env::var("ANTHROPIC_BASE_URL").unwrap(),"https://token-matrix.com");
-            let config=std::path::PathBuf::from(std::env::var_os("CLAUDE_CONFIG_DIR").unwrap()).join("settings.json");
-            assert!(std::fs::read_to_string(config).unwrap().contains("gpt-target"));
-            println!("{}",r#"{"type":"result","subtype":"success","result":"OK"}"#);
+            assert!(contents.contains("gpt-target") && contents.contains("apiKeyHelper"));
+            assert!(contents.contains("https://token-matrix.com") && !contents.contains("example-test-only"));
+            let token = args.iter().find_map(|s|s.strip_prefix("Reply with only ")).unwrap();
+            println!("{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"{token}\"}}");
         }"##).unwrap();
     assert!(
         tokio::process::Command::new("rustc")
@@ -242,71 +224,54 @@ async fn official_pi_executes_skill_tool_until_verified() {
         pi_api: "openai-completions",
     };
     let (ws, _) = pi::prepare(&binary, &skill, &selection, "example-test-only", &gateway).unwrap();
-    let install = Installation::new(
-        target,
-        "claude",
-        "old-model".into(),
-        root.path(),
-        root.path().join("profile"),
+    let home = root.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let product = home.join(format!("claude{}", std::env::consts::EXE_SUFFIX));
+    assert!(!product.exists());
+    fs::write(
+        ws.path().join("setup-claude/client-model.json"),
+        json!({"model":"old-model","protocol":"messages","baseUrl":"https://token-matrix.com"})
+            .to_string(),
     )
     .unwrap();
     let job = Job::new(
-        install,
+        "claude".into(),
+        target,
+        root.path().into(),
         ws,
         "gpt-pi".into(),
         binary,
         instructions.into(),
-        vec![
-            json!({"candidate":1,"model":"old-model"}),
-            json!({"candidate":2,"model":"gpt-target"}),
-        ],
+        vec![json!({"candidate":1,"model":"gpt-target"})],
         Arc::new(Diagnostics::new(root.path())),
     );
-    assert_eq!(
-        job.action("install", &mut Checkpoint::default(), "example-test-only")
-            .await,
-        Err("prerequisiteMissing")
-    );
-    let server = serve_pi_steps(
-        &listener,
-        &job,
-        &[
-            "verify",
-            "inspect",
-            "settle",
-            "detect",
-            "download",
-            "install",
-            "configure",
-            "verify",
-            "inspect",
-            "configure",
-            "verify",
-        ],
-        "probeModel",
-        json!({"candidate":2}),
-    );
-    let run = async { pi::run_skill(&job, "example-test-only").await.unwrap() };
-    tokio::time::timeout(Duration::from_secs(40), async { tokio::join!(run, server) })
-        .await
-        .unwrap();
-    assert_eq!(job.snapshot()["status"], "ready");
-    assert!(job.install.detected().unwrap());
-    assert_eq!(job.snapshot()["installed"], true);
-    assert_eq!(
-        job.install.verify("rejected-test-key", &job.log).await,
-        Err("clientExit")
-    );
-    assert!(job.install.detected().unwrap());
+    let server = serve_pi_steps(&listener, &product, job.workspace.path());
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let (result, ()) = tokio::join!(pi::run_skill(&job, "example-test-only"), server);
+        result.unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(job.status(), "ready");
+    assert!(home.join(".claude/settings.json").is_file());
 }
 
 async fn serve_pi_steps(
     listener: &tokio::net::TcpListener,
-    _job: &Job,
-    steps: &[&str],
-    cause: &str,
-    replacement: Value,
+    product: &std::path::Path,
+    workspace: &std::path::Path,
 ) {
+    let steps = [
+        "fetch_artifact",
+        "run_command",
+        "connection_files",
+        "write",
+        "verify_client",
+        "write",
+        "verify_client",
+    ];
+    let mut draft = String::new();
+    let mut helper = Value::Null;
     for (i, action) in steps.iter().enumerate() {
         let (socket, _) = listener.accept().await.unwrap();
         let mut input = BufReader::new(socket);
@@ -325,55 +290,81 @@ async fn serve_pi_steps(
         input.read_exact(&mut body).await.unwrap();
         let req: Value = serde_json::from_slice(&body).unwrap();
         let tools = req["tools"].as_array().expect("Pi 未注册 Skill 工具");
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0]["function"]["name"], "setup_action");
-        assert!(req["messages"].to_string().contains("setup_action"));
+        for name in [
+            "run_command",
+            "read",
+            "write",
+            "edit",
+            "fetch_artifact",
+            "connection_files",
+            "verify_client",
+        ] {
+            assert!(
+                tools.iter().any(|t| t["function"]["name"] == name),
+                "missing {name}"
+            );
+        }
         assert!(!req.to_string().contains("example-test-only"));
-        assert!(!req.to_string().contains("fixture-local-only"));
-        let mut call = json!({"action":action});
-        assert!(
-            tools[0]["function"]["parameters"]["properties"]
-                .get("taskId")
-                .is_none()
-        );
-        if *action == "inspect" && i > 0 && steps[i - 1] == "verify" && i > 1 {
-            let last = req["messages"].as_array().unwrap().last().unwrap();
-            assert_eq!(last["role"], "tool");
-            let content = last["content"].to_string();
-            assert!(
-                content.contains(cause)
-                    && content.contains("allowedActions")
-                    && content.contains("lastClientProbe")
-            );
-        }
-        if i > 0 && steps[i - 1] == "inspect" && *action == "configure" && i > 3 {
-            let last = req["messages"].as_array().unwrap().last().unwrap();
-            assert!(last["content"].to_string().contains("verifiedInstallation"));
-            for (k, v) in replacement.as_object().unwrap() {
-                call[k] = v.clone();
+        let last = req["messages"].as_array().unwrap().last().unwrap();
+        let call = match *action {
+            "fetch_artifact" => json!({}),
+            "run_command" => {
+                let data: Value = serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+                let source = data["file"].as_str().unwrap();
+                let quote = |value: &str| {
+                    if cfg!(windows) {
+                        format!("'{}'", value.replace('\'', "''"))
+                    } else {
+                        format!("'{}'", value.replace('\'', "'\\''"))
+                    }
+                };
+                let command = if cfg!(windows) {
+                    format!(
+                        "Copy-Item -LiteralPath {} -Destination {}; Write-Output pi-shell-fixture",
+                        quote(source),
+                        quote(product.to_str().unwrap())
+                    )
+                } else {
+                    format!(
+                        "cp {} {} && chmod +x {} && echo pi-shell-fixture",
+                        quote(source),
+                        quote(product.to_str().unwrap()),
+                        quote(product.to_str().unwrap())
+                    )
+                };
+                json!({"command":command})
             }
-        }
-        if i == 1 && steps[0] == "verify" {
-            assert!(req["messages"].to_string().contains("prerequisiteMissing"));
-        }
-        if *action == "settle" {
-            let chunk = json!({"model":"gpt-pi","id":"premature","object":"chat.completion.chunk","created":1,
-                "choices":[{"index":0,"delta":{"role":"assistant","content":"已完成。"},"finish_reason":"stop"}]});
-            let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
-            input.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
-            continue;
-        }
-        if i > 0 && steps[i - 1] == "settle" {
-            assert!(
-                req["messages"]
-                    .to_string()
-                    .contains("实际客户端仍未通过验证")
-            );
-        }
+            "connection_files" => {
+                assert!(last.to_string().contains("pi-shell-fixture"));
+                json!({})
+            }
+            "write" => {
+                if i == 3 {
+                    let info: Value =
+                        serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+                    draft = info["drafts"][0].as_str().unwrap().into();
+                    helper = info["helperCommand"].clone();
+                    assert!(std::path::Path::new(&draft).starts_with(workspace));
+                } else {
+                    assert!(last.to_string().contains("probeModel"), "{last}");
+                    assert!(
+                        !product
+                            .parent()
+                            .unwrap()
+                            .join(".claude/settings.json")
+                            .exists()
+                    );
+                }
+                let config = json!({"model":if i == 3 {"old-model"} else {"gpt-target"},"env":{"ANTHROPIC_BASE_URL":"https://token-matrix.com"},"apiKeyHelper":helper});
+                json!({"path":draft, "content":config.to_string()})
+            }
+            _ if i == 4 => json!({"program":product}),
+            _ => json!({"program":product,"candidate":1}),
+        };
         let arguments = call.to_string();
         let chunk = |delta: Value, stop: Value| json!({"model":"gpt-pi","id":format!("step-{i}"),"object":"chat.completion.chunk","created":1,"choices":[{"index":0,"delta":delta,"finish_reason":stop}]});
         let first = chunk(
-            json!({"role":"assistant","tool_calls":[{"index":0,"id":format!("call_{i}"),"type":"function","function":{"name":"setup_action","arguments":arguments}}]}),
+            json!({"role":"assistant","tool_calls":[{"index":0,"id":format!("call_{i}"),"type":"function","function":{"name":action,"arguments":arguments}}]}),
             Value::Null,
         );
         let last = chunk(json!({}), json!("tool_calls"));
@@ -406,4 +397,22 @@ async fn live_gemini_with_saved_profile() {
     .await
     .unwrap();
     assert_eq!(job.status(), "ready", "{}", job.snapshot());
+}
+
+#[tokio::test]
+#[ignore = "需要当前平台的随包 Pi 和 npm"]
+async fn pi_runtime_checks_codex_and_gemini_connections() {
+    let exe = std::env::current_exe().unwrap();
+    let binary = pi::binary_path(exe.parent().unwrap().parent().unwrap());
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("tests/fixtures/pi-clients.mjs");
+    let status = tokio::process::Command::new(binary)
+        .env("BUN_BE_BUN", "1")
+        .arg(fixture)
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success());
 }

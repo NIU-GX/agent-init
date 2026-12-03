@@ -1,7 +1,7 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "name": "setup-claude",
-  "version": "1.6.0",
+  "version": "2.0.0",
   "platform": "claude",
   "displayName": "Claude",
   "steps": [
@@ -32,6 +32,15 @@
         "install": {
           "operation": "copyExecutable"
         }
+      },
+      "lifecycle": {
+        "minimum": "2.1.334",
+        "maximum": "2.1.334",
+        "channels": [
+          "native",
+          "npm",
+          "managed"
+        ]
       }
     },
     {
@@ -54,6 +63,15 @@
         "install": {
           "operation": "copyExecutable"
         }
+      },
+      "lifecycle": {
+        "minimum": "2.1.334",
+        "maximum": "2.1.334",
+        "channels": [
+          "native",
+          "npm",
+          "managed"
+        ]
       }
     },
     {
@@ -76,6 +94,15 @@
         "install": {
           "operation": "copyExecutable"
         }
+      },
+      "lifecycle": {
+        "minimum": "2.1.334",
+        "maximum": "2.1.334",
+        "channels": [
+          "native",
+          "npm",
+          "managed"
+        ]
       }
     },
     {
@@ -98,6 +125,15 @@
         "install": {
           "operation": "copyExecutable"
         }
+      },
+      "lifecycle": {
+        "minimum": "2.1.334",
+        "maximum": "2.1.334",
+        "channels": [
+          "native",
+          "npm",
+          "managed"
+        ]
       }
     },
     {
@@ -120,6 +156,15 @@
         "install": {
           "operation": "copyExecutable"
         }
+      },
+      "lifecycle": {
+        "minimum": "2.1.334",
+        "maximum": "2.1.334",
+        "channels": [
+          "native",
+          "npm",
+          "managed"
+        ]
       }
     },
     {
@@ -142,6 +187,15 @@
         "install": {
           "operation": "copyExecutable"
         }
+      },
+      "lifecycle": {
+        "minimum": "2.1.334",
+        "maximum": "2.1.334",
+        "channels": [
+          "native",
+          "npm",
+          "managed"
+        ]
       }
     }
   ]

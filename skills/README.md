@@ -39,6 +39,24 @@
 - Pi 将本次 Key 返回的完整候选列表交给 LLM，结合目标产品和协议选择一个模型。发布者无需填写候选型号或系列。
 - `connection` 描述目标客户端的 Token Matrix 网关及协议。宿主将本次选择写入任务专用的 `client-model.json`，供该 Skill 配置与验证客户端。Pi 的模型另行选取，两者共用本次 Key。
 
+## 已有安装与原渠道升级
+
+宿主 0.1.1 起支持 `targets[].lifecycle`。每次准备任务从本次签名清单读取目标，已开始的任务保留原来的清单。下例表示 2.1.334 至 2.1.340 可直接复用，首次安装和升级使用同一目标记录里的 `version`。省略 `lifecycle` 的历史清单使用精确版本，已有旧版本会报告缺少更新渠道。
+
+```json
+"lifecycle": {
+  "minimum": "2.1.334",
+  "maximum": "2.1.340",
+  "channels": ["native", "npm", "managed"]
+}
+```
+
+- CLI 支持官方 Claude 原生安装、三个已注册 CLI 的 npm 全局安装，以及应用管理的历史安装。npm 以原前缀和精确包版本更新。外部独立文件与发布摘要一致时可复用。遇到同名未知入口、检测失败或高于范围的版本时返回原因。
+- Desktop 在对应系统选择一种渠道。Windows 的 `winget` 使用卸载注册表键、软件发布者和已签名入口；原渠道升级需要 WinGet 包标识。 `msstore` 使用商店产品 ID、包族名和软件包发布者。macOS 的 `homebrew` 使用 cask、Bundle ID 和签名 Team ID；原渠道升级需要匹配已安装 cask。Linux 的 `flatpak` 使用应用 ID 和安装范围内的 remote。系统更新器必须支持任务指定的目标版本。
+- Desktop 的 `lifecycle.desktop` 提供 `package`（渠道包标识）、`application`（系统应用标识）、`publisher`（签名身份或 Flatpak remote）和 `executable`（程序名）。系统渠道提供安装和更新时可以省略 `artifact`。Skill 应核对包名、实际入口和运行目录。
+- `<平台>-desktop-messages` 面向支持用户级 Claude 配置、Messages 环境变量及 `-p --output-format json` 探针的桌面程序；`<平台>-desktop-responses` 要求支持用户级 Codex 配置和 `exec --json` 探针。两者从正常用户环境打开已验证的 GUI 程序。`lifecycle.desktop.configDirectory` 指明该产品在用户主目录下实际读取的点目录（例如 `.example`），缺少普通入口配置能力时返回原因。发布者须用真实产品验证参数、配置、系统入口和模型响应。采用其他配置或探针协议的 Desktop 需要相应 Pi 扩展适配器。
+- Pi 用当前用户的命令工具检测实际入口、查询包管理器并执行安装。清单格式 2 需要宿主 0.1.3 或更高版本。包含 Gemini 备用协议的发布目录需要宿主 0.1.4 或更高版本。
+
 ## 本地校验与发布
 
 ### 桌面开发
@@ -68,4 +86,4 @@ node scripts/package-skills.mjs build <全新暂存目录> <索引修订号> <�
 
 ## Pi 与宿主的边界
 
-平台正文描述要交付的客户端、允许使用的发布目标以及实际推理验收条件。Pi 从任务私有工具读取设备状态并决定动作；扩展负责绑定任务，模型仅提交动作以及配置所需的候选编号或协议。宿主按已核实的安装、制品与配置检查前置条件。错误回执附上当前状态和可用动作，使 Pi 可以纠正并继续，正常启动和真实连接探针使用同一档案。
+平台 Skill 包含检测、安装、升级、用户配置和故障处理步骤。Pi 通过内置 read、write、edit 以及扩展的 run_command 在本机执行。fetch_artifact 按签名清单下载，connection_files 提供配置草稿和系统凭据引用，verify_client 临时应用草稿并用普通客户端验证连接。探针失败时扩展恢复本轮配置，探针通过后交给桌面端记录已验证的启动入口。桌面端管理目录信任、Pi 进程、系统密钥库、任务快照及窗口操作。

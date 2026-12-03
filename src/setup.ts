@@ -29,10 +29,12 @@ export const phases = [
 export interface SetupTask {
   id: string;
   status: "running" | "failed" | "cancelled" | "ready";
-  phase: typeof phases[number]["id"];
+  phase: typeof phases[number]["id"] | "upgrade";
   message: string;
+  preparation?: "reuse" | "upgrade" | "install";
   installed: boolean;
   canRetry: boolean;
+  needsArtifacts?: boolean | null;
   downloaded?: number;
   total?: number;
 }
@@ -75,6 +77,10 @@ const messages: Record<string, string> = {
   digestMismatch: "安装信息校验失败，请稍后重试。",
   storage: "暂时无法访问系统密钥库，请检查后重试。",
   unavailable: "暂未提供适用于此设备的安装方案。",
+  desktopAdapterMissing: "此桌面产品缺少配置或连接验证适配。",
+  clientBusy: "另一个任务正在使用这个客户端，请稍后重试。",
+  configConflict: "客户端连接设置已变化，请重新准备。",
+  instanceChanged: "原客户端入口已变化，请重新准备。",
   unsupportedTarget: "这个客户端版本暂未提供自动安装支持。",
   launch: "无法打开客户端，请重试。",
 };

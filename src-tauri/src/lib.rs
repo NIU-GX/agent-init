@@ -5,8 +5,31 @@ mod tools;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--client-credential")) {
+        use std::io::{IsTerminal, Write};
+        let platform = args.next().and_then(|s| s.into_string().ok());
+        let result = (|| {
+            let id = platform.as_deref().ok_or(())?;
+            if args.next().is_some() || std::io::stdout().is_terminal() {
+                return Err(());
+            }
+            let key = zeroize::Zeroizing::new(
+                setup::client_key_entry(id)
+                    .map_err(|_| ())?
+                    .get_password()
+                    .map_err(|_| ())?,
+            );
+            std::io::stdout()
+                .lock()
+                .write_all(key.as_bytes())
+                .map_err(|_| ())
+        })();
+        std::process::exit(if result.is_ok() { 0 } else { 1 });
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             app.manage(setup::Setup::new(
                 app.path().app_data_dir()?,

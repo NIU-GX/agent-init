@@ -22,23 +22,112 @@ fn https(value: &str) -> Result<Url> {
     Ok(url)
 }
 
-pub fn digest(path: &Path) -> Result<String> {
+pub async fn digest(path: &Path) -> Result<String> {
     let mut hash = Sha256::new();
-    let mut input = fs::File::open(path).map_err(|_| "artifactRead")?;
-    io::copy(&mut input, &mut hash).map_err(|_| "artifactRead")?;
+    use tokio::io::AsyncReadExt;
+    let mut input = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| "artifactRead")?;
+    let mut buffer = vec![0; 256 * 1024];
+    loop {
+        let n = input.read(&mut buffer).await.map_err(|_| "artifactRead")?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
     Ok(format!("{:x}", hash.finalize()))
 }
 
-pub async fn fetch(artifact: &Artifact, cache: &Path, log: &Diagnostics) -> Result<PathBuf> {
+pub type Progress<'a> = dyn Fn(u64, Option<u64>) + Send + Sync + 'a;
+
+pub fn write_error(error: io::Error) -> &'static str {
+    if error.kind() == io::ErrorKind::StorageFull {
+        "diskFull"
+    } else {
+        "artifactWrite"
+    }
+}
+
+#[cfg(windows)]
+fn available_space(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let path: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut available = 0;
+    // path 已以 NUL 结尾，available 在调用期间有效，其余两个输出为可选。
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(available)
+}
+
+#[cfg(unix)]
+fn available_space(path: &Path) -> Option<u64> {
+    let stat = rustix::fs::statvfs(path).ok()?;
+    Some(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
+fn check_capacity(total: Option<u64>, available: Option<u64>) -> Result<()> {
+    if total.is_some_and(|n| n > LIMIT) {
+        return Err("artifactSize");
+    }
+    if total.zip(available).is_some_and(|(n, free)| n > free) {
+        return Err("diskFull");
+    }
+    Ok(())
+}
+
+async fn receive(
+    mut response: reqwest::Response,
+    destination: &Path,
+    sha256: &str,
+    progress: &Progress<'_>,
+) -> Result<()> {
+    let cache = destination.parent().ok_or("artifactWrite")?;
+    let total = response.content_length();
+    progress(0, total);
+    check_capacity(total, available_space(cache))?;
+    let mut file = tempfile::NamedTempFile::new_in(cache).map_err(write_error)?;
+    let mut size = 0;
+    let mut hash = Sha256::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "network")? {
+        size += chunk.len() as u64;
+        if size > LIMIT {
+            return Err("artifactSize");
+        }
+        file.write_all(&chunk).map_err(write_error)?;
+        hash.update(&chunk);
+        progress(size, total);
+    }
+    if format!("{:x}", hash.finalize()) != sha256 {
+        return Err("digestMismatch");
+    }
+    file.persist(destination)
+        .map_err(|e| write_error(e.error))?;
+    Ok(())
+}
+
+pub async fn fetch(
+    artifact: &Artifact,
+    cache: &Path,
+    log: &Diagnostics,
+    progress: &Progress<'_>,
+) -> Result<PathBuf> {
     if artifact.sha256.len() != 64
         || !artifact.sha256.bytes().all(|b| b.is_ascii_hexdigit())
         || artifact.urls.is_empty()
     {
         return Err("invalidManifest");
     }
-    fs::create_dir_all(cache).map_err(|_| "artifactWrite")?;
+    fs::create_dir_all(cache).map_err(write_error)?;
     let destination = cache.join(&artifact.sha256);
-    if destination.is_file() && digest(&destination)? == artifact.sha256 {
+    if destination.is_file() && digest(&destination).await? == artifact.sha256 {
         log.write(
             "INFO",
             "skill.download",
@@ -59,6 +148,7 @@ pub async fn fetch(artifact: &Artifact, cache: &Path, log: &Diagnostics) -> Resu
         .https_only(true)
         .user_agent("AgentInit-Setup")
         .connect_timeout(Duration::from_secs(12))
+        .read_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(480))
         .redirect(reqwest::redirect::Policy::custom(move |r| {
             if r.previous().len() < 5
@@ -81,8 +171,9 @@ pub async fn fetch(artifact: &Artifact, cache: &Path, log: &Diagnostics) -> Resu
                 "skill.download",
                 format_args!("制品线路 #{}，尝试 {attempt}", index + 1),
             );
+            progress(0, None);
             let result = async {
-                let mut response = client
+                let response = client
                     .get(url.clone())
                     .send()
                     .await
@@ -99,28 +190,15 @@ pub async fn fetch(artifact: &Artifact, cache: &Path, log: &Diagnostics) -> Resu
                 if !response.status().is_success() {
                     return Err("artifactHttp");
                 }
-                let mut file =
-                    tempfile::NamedTempFile::new_in(cache).map_err(|_| "artifactWrite")?;
-                let mut size = 0;
-                let mut hash = Sha256::new();
-                while let Some(chunk) = response.chunk().await.map_err(|_| "network")? {
-                    size += chunk.len() as u64;
-                    if size > LIMIT {
-                        return Err("artifactSize");
-                    }
-                    hash.update(&chunk);
-                    file.write_all(&chunk).map_err(|_| "artifactWrite")?;
-                }
-                if format!("{:x}", hash.finalize()) != artifact.sha256 {
-                    return Err("digestMismatch");
-                }
-                file.persist(&destination).map_err(|_| "artifactWrite")?;
-                Ok(())
+                receive(response, &destination, &artifact.sha256, progress).await
             }
             .await;
             match result {
                 Ok(()) => return Ok(destination),
                 Err(code) => {
+                    if matches!(code, "diskFull" | "artifactWrite") {
+                        return Err(code);
+                    }
                     last = code;
                     log.write(
                         "WARN",
@@ -242,4 +320,69 @@ pub fn tree_hash(root: &Path) -> Result<String> {
     let mut hash = Sha256::new();
     visit(root, root, &mut hash)?;
     Ok(format!("{:x}", hash.finalize()))
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn content_length_is_checked_against_available_space() {
+        assert_eq!(
+            check_capacity(Some(419112096), Some(176721920)),
+            Err("diskFull")
+        );
+        assert_eq!(check_capacity(Some(64), Some(64)), Ok(()));
+        assert_eq!(check_capacity(None, Some(0)), Ok(()));
+        assert_eq!(write_error(io::ErrorKind::StorageFull.into()), "diskFull");
+        let temp = tempfile::tempdir().unwrap();
+        assert!(available_space(temp.path()).is_some());
+    }
+
+    #[tokio::test]
+    async fn aborting_stalled_body_discards_partial_file_and_preserves_verified_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("new-artifact");
+        let cached = root.path().join("verified");
+        fs::write(&cached, b"verified").unwrap();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 2048];
+            socket.read(&mut request).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\npart")
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), socket.read(&mut request)).await
+        });
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{addr}"))
+            .send()
+            .await
+            .unwrap();
+        let (tx, mut updates) = tokio::sync::mpsc::unbounded_channel();
+        let worker = tokio::spawn(async move {
+            receive(response, &destination, "", &|size, total| {
+                tx.send((size, total)).unwrap();
+            })
+            .await
+        });
+        assert_eq!(updates.recv().await, Some((0, Some(64))));
+        assert_eq!(updates.recv().await, Some((4, Some(64))));
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        let closed = server.await.unwrap().unwrap();
+        assert!(matches!(closed, Ok(0) | Err(_)));
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        assert_eq!(fs::read(cached).unwrap(), b"verified");
+    }
 }
