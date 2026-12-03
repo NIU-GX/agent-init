@@ -694,8 +694,19 @@ mod tests {
         let data =
             std::env::temp_dir().join(format!("agent-init-skills-{}-{nonce}", std::process::id()));
         let log = Diagnostics::new(&data);
-        let resources = std::env::current_exe().unwrap();
-        let bundled = resources.parent().unwrap().parent().unwrap().join("skills");
+        let bundled = data.join("resources/skills");
+        let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../skills");
+        for platform in ["codex", "claude", "gemini"] {
+            let folder = format!("setup-{platform}");
+            fs::create_dir_all(bundled.join(&folder)).unwrap();
+            for file in ["manifest.json", "SKILL.md"] {
+                fs::copy(
+                    repository.join(&folder).join(file),
+                    bundled.join(&folder).join(file),
+                )
+                .unwrap();
+            }
+        }
         let source = SkillSource::configured(&log, bundled, None, None);
         assert!(matches!(&source, SkillSource::Local(_)));
         let mut setup = Setup {
