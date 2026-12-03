@@ -68,7 +68,7 @@ struct Manifest {
     targets: Vec<Target>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Target {
     os: String,
     arch: String,
@@ -81,13 +81,97 @@ pub struct Target {
     pub adapter: String,
     #[serde(default)]
     pub version: String,
+    #[serde(default)]
+    pub lifecycle: Option<Lifecycle>,
     pub artifact: Option<Artifact>,
     #[serde(default)]
     pub runtimes: Vec<Runtime>,
     pub connection: Connection,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Lifecycle {
+    pub minimum: String,
+    pub maximum: String,
+    pub channels: Vec<String>,
+    #[serde(default)]
+    pub desktop: Option<DesktopIdentity>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DesktopIdentity {
+    pub package: String,
+    pub publisher: String,
+    pub application: String,
+    pub executable: String,
+    #[serde(default)]
+    pub config_directory: Option<String>,
+}
+
+impl Target {
+    pub fn bounds(&self) -> Result<(semver::Version, semver::Version), &'static str> {
+        let parse = |s: &str| semver::Version::parse(s).map_err(|_| "invalidManifest");
+        let target = parse(&self.version)?;
+        let Some(policy) = &self.lifecycle else {
+            return Ok((target.clone(), target));
+        };
+        let min = parse(&policy.minimum)?;
+        let max = parse(&policy.maximum)?;
+        let mut channels = HashSet::new();
+        let desktop = self.kind == "desktop";
+        if target < min
+            || target > max
+            || policy.channels.is_empty()
+            || desktop && policy.channels.len() != 1
+            || desktop != policy.desktop.is_some()
+            || policy.channels.iter().any(|c| {
+                !channels.insert(c)
+                    || !match c.as_str() {
+                        "npm" | "managed" => !desktop,
+                        "native" => !desktop && self.product == "claude-code",
+                        "winget" | "msstore" => desktop && self.os == "windows",
+                        "homebrew" => desktop && self.os == "macos",
+                        "flatpak" => desktop && self.os == "linux",
+                        _ => false,
+                    }
+            })
+        {
+            return Err("invalidManifest");
+        }
+        if let Some(id) = &policy.desktop {
+            for s in [&id.package, &id.application, &id.executable] {
+                if s.is_empty()
+                    || s.len() > 160
+                    || !s.as_bytes()[0].is_ascii_alphanumeric()
+                    || !s
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._- ".contains(&b))
+                    || s.contains("..")
+                {
+                    return Err("invalidManifest");
+                }
+            }
+            if id
+                .config_directory
+                .as_ref()
+                .is_some_and(|dir| !dir.strip_prefix('.').is_some_and(valid_id))
+            {
+                return Err("invalidManifest");
+            }
+            if id.publisher.trim().is_empty()
+                || id.publisher.len() > 512
+                || id.publisher.chars().any(char::is_control)
+            {
+                return Err("invalidManifest");
+            }
+        }
+        Ok((min, max))
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Artifact {
     pub urls: Vec<String>,
@@ -104,20 +188,20 @@ pub enum InstallFile {
     ExtractPackage,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Runtime {
     pub id: String,
     pub version: String,
     pub artifact: Artifact,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Connection {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_protocols: Vec<String>,
     pub base_url: String,
     pub protocol: String,
-    #[serde(default)]
-    pub fallback_protocols: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -177,7 +261,7 @@ impl Skill {
 impl Bundle {
     fn validate(&self, platform: &str) -> Result<Manifest, &'static str> {
         let manifest = Manifest::deserialize(&self.manifest).map_err(|_| "invalidManifest")?;
-        if manifest.schema_version != 1
+        if !matches!(manifest.schema_version, 1 | 2)
             || !valid_id(platform)
             || manifest.platform != platform
             || manifest.name != format!("setup-{platform}")
@@ -200,6 +284,9 @@ impl Manifest {
         let target = matches.next().ok_or("unavailable")?;
         if matches.next().is_some() || !valid_id(&target.connection.protocol) {
             return Err("protocol");
+        }
+        if target.lifecycle.is_some() {
+            target.bounds()?;
         }
         Ok(target)
     }

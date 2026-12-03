@@ -6,54 +6,32 @@
 
 ## Requirements
 
-### Requirement: Password sign in
-界面 SHALL 提供邮箱与密码真实登录，密码默认隐藏，提交中阻止重复请求，错误保留账号且不得泄露密码或令牌。真实模式 SHALL 通过桌面认证服务验证，不使用演示账号或存储标志判断成功。
-
-#### Scenario: Successful sign in
-- **WHEN** 用户提交邮箱密码且认证服务完成 token 和当前用户校验
-- **THEN** 进入工具首页，展示账号已登录；未接入的工具安装与服务配置显示“暂未接入”并禁用操作，不生成模拟状态
-
-#### Scenario: Authentication rejected
-- **WHEN** 认证服务拒绝凭据
-- **THEN** 表单显示“账号或密码不正确”，允许重新输入，不自动创建本地登录态
-
-#### Scenario: Network unavailable
-- **WHEN** 登录请求超时或无法连接
-- **THEN** 显示“暂时无法连接服务，请检查网络后重试”并提供重试和网络设置入口；网络设置说明检查系统网络，不提供无实际效果的代理表单
-
-#### Scenario: MFA prompt
-- **WHEN** 认证服务要求 MFA
-- **THEN** 显示六位验证码输入、验证和取消入口，清空密码，验证期间阻止重复提交，不进入已登录首页
-
-### Requirement: Session status
-界面 SHALL 区分已登录、离线缓存和需要重新登录，离线缓存不得表示服务连接已验证或允许未经授权的新配置变更。
-
-#### Scenario: Session expires
-- **WHEN** 会话失效且自动续期失败
-- **THEN** 提示重新登录，保留工具与任务的可见状态，暂停需要账号授权的新操作
-
-#### Scenario: Offline with cached inventory
-- **WHEN** 服务不可达但存在上次的工具信息
-- **THEN** 允许查看信息，标注“上次检测”，不显示实时可用的虚假结论
-
-### Requirement: Sign out impact
-界面 SHALL 在退出前说明本次清理应用会话、远端撤销可能无法确认且不处理 CLI 设备凭据；退出不得自动卸载工具或删除原有配置档案。退出确认后 SHALL 先清理本机凭据再尝试远端退出。
-
-#### Scenario: Confirm sign out
-- **WHEN** 用户确认退出
-- **THEN** 清理本机应用会话并返回登录页，保留安装及配置恢复记录，显示远端撤销的实际确认状态
-
-#### Scenario: Revocation pending
-- **WHEN** 远端请求失败或只返回普通 success
-- **THEN** 明确显示“已退出本机，远端撤销未确认”，不保持已登录状态，不宣称设备凭据已撤销
-
 ### Requirement: Demonstration integrity
-产品 SHALL 移除演示模式、演示登录入口、场景切换及模拟任务，仅允许通过真实认证进入首页；未接入功能 SHALL 明确不可用，不显示模拟成功或伪造安装、配置和连接状态。测试 mock 仅用于测试，不进入产品入口。
+界面 SHALL 只用桌面后端真实连接及任务投影，忽略旧演示标志。
 
 #### Scenario: Preview login
-- **WHEN** 用户曾保存演示会话标志后重新打开应用
-- **THEN** 忽略该标志，仅通过安全存储恢复真实会话或显示真实账号登录表单
+- **WHEN** 存在历史演示标志或旧账号状态
+- **THEN** 忽略标志，只通过真实密钥复验或在选择平台后提示输入密钥。
 
 #### Scenario: Browser preview
-- **WHEN** 在没有 Tauri IPC 的浏览器中打开应用
-- **THEN** 提示使用桌面客户端并禁用登录，不提供演示入口，不回退为认证成功
+- **WHEN** 无 Tauri IPC
+- **THEN** 提示打开桌面客户端并禁用提交和安装，不模拟成功。
+
+### Requirement: Key onboarding and reconnection
+界面 SHALL 在用户选择平台后显示该平台的密钥页，提供鼠标粘贴、密文输入和“开始安装”。提交后自动完成授权检查并准备该平台；支持在设置更换和移除本机 Key。
+
+#### Scenario: 首次使用
+- **WHEN** 用户打开桌面应用且没有已验证 Key
+- **THEN** 先显示平台卡片，选中后才能粘贴并提交，无需邮箱、验证码或额外确认。
+
+#### Scenario: 离线重启
+- **WHEN** 本机有凭据但暂时无法复验
+- **THEN** 显示连接待验证及重试；已有安装可见，禁止新准备任务。
+
+#### Scenario: 移除连接
+- **WHEN** 用户确认移除本机密钥
+- **THEN** 返回平台选择页，首页不展示移除成功文案。
+
+#### Scenario: 点击粘贴
+- **WHEN** 用户在桌面密钥页点击粘贴
+- **THEN** 读取系统剪贴板文本并填入密文输入框；读取失败或内容为空时保留原输入。

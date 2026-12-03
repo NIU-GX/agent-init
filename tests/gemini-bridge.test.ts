@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { upstreamRequest } from "../src-tauri/src/setup/gemini-bridge.mjs";
+import { upstreamRequest } from "../src-tauri/resources/pi/setup/gemini-bridge.mjs";
 
 const turn = {
   systemInstruction: { parts: [{ text: "system message" }] },

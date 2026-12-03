@@ -1,7 +1,7 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "name": "setup-gemini",
-  "version": "1.6.0",
+  "version": "2.1.0",
   "platform": "gemini",
   "displayName": "Gemini",
   "steps": [
@@ -50,7 +50,15 @@
             }
           }
         }
-      ]
+      ],
+      "lifecycle": {
+        "minimum": "0.72.0",
+        "maximum": "0.72.0",
+        "channels": [
+          "npm",
+          "managed"
+        ]
+      }
     },
     {
       "os": "windows",
@@ -90,7 +98,15 @@
             }
           }
         }
-      ]
+      ],
+      "lifecycle": {
+        "minimum": "0.72.0",
+        "maximum": "0.72.0",
+        "channels": [
+          "npm",
+          "managed"
+        ]
+      }
     },
     {
       "os": "macos",
@@ -130,7 +146,15 @@
             }
           }
         }
-      ]
+      ],
+      "lifecycle": {
+        "minimum": "0.72.0",
+        "maximum": "0.72.0",
+        "channels": [
+          "npm",
+          "managed"
+        ]
+      }
     },
     {
       "os": "macos",
@@ -170,7 +194,15 @@
             }
           }
         }
-      ]
+      ],
+      "lifecycle": {
+        "minimum": "0.72.0",
+        "maximum": "0.72.0",
+        "channels": [
+          "npm",
+          "managed"
+        ]
+      }
     },
     {
       "os": "linux",
@@ -210,7 +242,15 @@
             }
           }
         }
-      ]
+      ],
+      "lifecycle": {
+        "minimum": "0.72.0",
+        "maximum": "0.72.0",
+        "channels": [
+          "npm",
+          "managed"
+        ]
+      }
     },
     {
       "os": "linux",
@@ -250,7 +290,15 @@
             }
           }
         }
-      ]
+      ],
+      "lifecycle": {
+        "minimum": "0.72.0",
+        "maximum": "0.72.0",
+        "channels": [
+          "npm",
+          "managed"
+        ]
+      }
     }
   ]
 }

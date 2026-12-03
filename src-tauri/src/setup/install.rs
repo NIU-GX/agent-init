@@ -1,6 +1,11 @@
+mod lifecycle;
+mod user_config;
+
 use super::{
     Diagnostics, Result, artifacts,
     catalog::{Artifact, InstallFile, Target},
+    desktop,
+    discovery::{self, Client, Search},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -12,15 +17,24 @@ use std::{
 };
 use tokio::process::Command;
 
-const GEMINI_BRIDGE: &str = include_str!("gemini-bridge.mjs");
-
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Inspection {
     os: &'static str,
     arch: &'static str,
     pub verified_installation: Option<bool>,
-    installation_error: Option<&'static str>,
+    pub needs_upgrade: bool,
+    pub system_installer: bool,
+    pub needs_artifacts: bool,
+    pub installed_client: Option<Client>,
+    pub kind: String,
+    pub product: String,
+    pub required_version: String,
+    pub compatible_minimum: String,
+    pub compatible_maximum: String,
+    pub terminal_visible: Option<bool>,
+    pub installation_error: Option<&'static str>,
+    pub user_config: Value,
     pub verified_artifacts: Vec<bool>,
     profile_file_present: bool,
 }
@@ -30,7 +44,11 @@ pub struct Installation {
     binding: std::sync::Mutex<(String, String)>,
     last_probe: std::sync::Mutex<Value>,
     pub platform: String,
+    engine: &'static str,
     pub profile: PathBuf,
+    pub(super) search: Search,
+    selected: std::sync::Mutex<Option<Client>>,
+    pending_config: std::sync::Mutex<Option<Vec<user_config::Edit>>>,
     store: PathBuf,
     cache: PathBuf,
 }
@@ -43,75 +61,104 @@ impl Installation {
         root: &Path,
         profile: PathBuf,
     ) -> Result<Self> {
-        if target.kind != "cli"
-            || !matches!(
-                (
-                    platform,
-                    target.product.as_str(),
-                    target.adapter.as_str(),
-                    target.connection.protocol.as_str()
-                ),
-                ("claude", "claude-code", "claude-cli-messages", "messages")
-                    | ("codex", "codex", "codex-cli-responses", "responses")
-                    | ("gemini", "gemini-cli", "gemini-cli-generative-ai", "gemini")
-            )
+        target.bounds()?;
+        let engine = match (
+            target.kind.as_str(),
+            target.product.as_str(),
+            target.adapter.as_str(),
+            target.connection.protocol.as_str(),
+        ) {
+            ("cli", "claude-code", "claude-cli-messages", "messages") if platform == "claude" => {
+                "claude"
+            }
+            ("cli", "codex", "codex-cli-responses", "responses") if platform == "codex" => "codex",
+            ("cli", "gemini-cli", "gemini-cli-generative-ai", "gemini") if platform == "gemini" => {
+                "gemini"
+            }
+            ("desktop", _, adapter, "messages")
+                if adapter == format!("{platform}-desktop-messages") =>
+            {
+                "claude"
+            }
+            ("desktop", _, adapter, "responses")
+                if adapter == format!("{platform}-desktop-responses") =>
+            {
+                "codex"
+            }
+            ("desktop", _, _, _) => return Err("desktopAdapterMissing"),
+            _ => return Err("unsupportedTarget"),
+        };
+        let desktop = target.kind == "desktop";
+        if desktop
+            && target
+                .lifecycle
+                .as_ref()
+                .and_then(|l| l.desktop.as_ref())
+                .is_none()
         {
-            return Err("unsupportedTarget");
+            return Err("desktopAdapterMissing");
         }
-        if semver::Version::parse(&target.version).is_err() {
-            return Err("invalidManifest");
-        }
-        let artifact = target.artifact.as_ref().ok_or("invalidManifest")?;
-        let mut identity = Sha256::new();
-        for item in [
-            platform,
-            &target.version,
-            &target.adapter,
-            &artifact.sha256,
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-        ] {
-            identity.update(item);
-            identity.update([0]);
-        }
-        if platform == "gemini" {
-            let [runtime] = target.runtimes.as_slice() else {
-                return Err("unsupportedTarget");
-            };
-            if runtime.id != "node" || semver::Version::parse(&runtime.version).is_err() {
+        let store = if desktop {
+            if !target.runtimes.is_empty() {
+                return Err("desktopAdapterMissing");
+            }
+            root.join("clients").join(format!("desktop-{platform}"))
+        } else {
+            let artifact = target.artifact.as_ref().ok_or("invalidManifest")?;
+            let mut identity = Sha256::new();
+            for item in [
+                platform,
+                &target.version,
+                &target.adapter,
+                &artifact.sha256,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+            ] {
+                identity.update(item);
+                identity.update([0]);
+            }
+            if platform == "gemini" {
+                let [runtime] = target.runtimes.as_slice() else {
+                    return Err("unsupportedTarget");
+                };
+                if runtime.id != "node" || semver::Version::parse(&runtime.version).is_err() {
+                    return Err("unsupportedTarget");
+                }
+                identity.update(&runtime.artifact.sha256);
+            } else if !target.runtimes.is_empty() {
                 return Err("unsupportedTarget");
             }
-            identity.update(&runtime.artifact.sha256);
-        } else if !target.runtimes.is_empty() {
-            return Err("unsupportedTarget");
-        }
-        let mut executable_count = 0;
-        let mut packages = 0;
-        for record in target
-            .artifact
-            .iter()
-            .chain(target.runtimes.iter().map(|r| &r.artifact))
-        {
-            let layout = record.install.as_ref().ok_or("unsupportedTarget")?;
-            identity.update(serde_json::to_vec(layout).map_err(|_| "invalidManifest")?);
-            match layout {
-                InstallFile::ExtractPackage => packages += 1,
-                _ => executable_count += 1,
+            let mut executable_count = 0;
+            let mut packages = 0;
+            for record in target
+                .artifact
+                .iter()
+                .chain(target.runtimes.iter().map(|r| &r.artifact))
+            {
+                let layout = record.install.as_ref().ok_or("unsupportedTarget")?;
+                identity.update(serde_json::to_vec(layout).map_err(|_| "invalidManifest")?);
+                match layout {
+                    InstallFile::ExtractPackage => packages += 1,
+                    _ => executable_count += 1,
+                }
             }
-        }
-        if executable_count != 1 || packages != usize::from(platform == "gemini") {
-            return Err("invalidManifest");
-        }
-        let store = root
-            .join("clients")
-            .join(format!("{:x}", identity.finalize()));
+            if executable_count != 1 || packages != usize::from(platform == "gemini") {
+                return Err("invalidManifest");
+            }
+            root.join("clients")
+                .join(format!("{:x}", identity.finalize()))
+        };
         let protocol = target.connection.protocol.clone();
         Ok(Self {
             target,
             platform: platform.into(),
+            engine,
             binding: std::sync::Mutex::new((model, protocol)),
             last_probe: std::sync::Mutex::new(Value::Null),
             store,
+            search: Search::current(),
+            selected: Default::default(),
+            pending_config: Default::default(),
             profile,
             cache: root.join("artifacts"),
         })
@@ -120,7 +167,7 @@ impl Installation {
     fn bin_name(&self) -> String {
         format!(
             "{}{}",
-            if self.platform == "gemini" {
+            if self.engine == "gemini" {
                 "node"
             } else {
                 &self.platform
@@ -129,80 +176,115 @@ impl Installation {
         )
     }
 
-    pub fn detected(&self) -> Result<bool> {
-        if !self.store.try_exists().map_err(|_| "artifactRead")? {
-            return Ok(false);
-        }
-        let expected =
-            fs::read_to_string(self.store.join("digest")).map_err(|_| "installedModified")?;
-        if artifacts::tree_hash(&self.store.join("files"))? != expected {
-            return Err("installedModified");
-        }
-        Ok(true)
-    }
-
     pub fn probe_observation(&self) -> Value {
         self.last_probe.lock().unwrap().clone()
     }
 
-    pub fn inspect(&self) -> Inspection {
-        let profile_file = match self.platform.as_str() {
-            "gemini" => ".gemini/settings.json",
-            "claude" => ".claude/settings.json",
-            _ => ".codex/config.toml",
-        };
-        let cached = self
+    pub async fn inspect(&self) -> Inspection {
+        let user_config = self.config_observation();
+        let mut cached = Vec::new();
+        for artifact in self
             .target
             .artifact
             .iter()
             .chain(self.target.runtimes.iter().map(|r| &r.artifact))
-            .map(|a| self.cached(&a.sha256).is_ok())
-            .collect::<Vec<_>>();
-        let installed = self.detected();
+        {
+            cached.push(self.cached(&artifact.sha256).await.is_ok());
+        }
+        let observed = self.discover().await;
+        let installed_client = observed.as_ref().ok().and_then(|c| c.clone());
+        let installed = observed.and_then(|client| self.compatible(client.as_ref()));
         Inspection {
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
+            system_installer: self.uses_system_installer(),
+            needs_artifacts: self.needs_artifacts(installed, installed_client.as_ref()),
+            needs_upgrade: installed == Err("upgradeRequired"),
+            compatible_minimum: self
+                .target
+                .lifecycle
+                .as_ref()
+                .map_or(&self.target.version, |l| &l.minimum)
+                .clone(),
+            compatible_maximum: self
+                .target
+                .lifecycle
+                .as_ref()
+                .map_or(&self.target.version, |l| &l.maximum)
+                .clone(),
+            terminal_visible: installed_client
+                .as_ref()
+                .filter(|_| self.target.kind == "cli")
+                .map(|c| self.on_path(c)),
+            installed_client,
+            kind: self.target.kind.clone(),
+            product: self.target.product.clone(),
+            required_version: self.target.version.clone(),
             verified_installation: installed.ok(),
             installation_error: installed.err(),
+            profile_file_present: user_config["present"] == true,
+            user_config,
             verified_artifacts: cached,
-            profile_file_present: self.profile.join(profile_file).is_file(),
         }
     }
 
-    pub async fn download(&self, log: &Diagnostics) -> Result<()> {
-        artifacts::fetch(
-            self.target.artifact.as_ref().ok_or("invalidManifest")?,
-            &self.cache,
-            log,
-        )
-        .await?;
-        for runtime in &self.target.runtimes {
-            artifacts::fetch(&runtime.artifact, &self.cache, log).await?;
+    fn needs_artifacts(&self, installed: Result<bool>, client: Option<&Client>) -> bool {
+        match installed {
+            Ok(false) => {
+                self.target.kind == "cli"
+                    && (!self.uses_system_installer() || self.channel_enabled("native"))
+            }
+            Err("upgradeRequired") => client.is_some_and(|c| c.source == "managed"),
+            _ => false,
+        }
+    }
+
+    pub async fn download(
+        &self,
+        log: &Diagnostics,
+        progress: &artifacts::Progress<'_>,
+    ) -> Result<()> {
+        let _guard = self.lock()?;
+        let client = self.discover().await?;
+        let installed = self.compatible(client.as_ref());
+        if !self.needs_artifacts(installed, client.as_ref()) {
+            return match installed {
+                Ok(_) | Err("upgradeRequired") => Ok(()),
+                Err(code) => Err(code),
+            };
+        }
+        for artifact in self
+            .target
+            .artifact
+            .iter()
+            .chain(self.target.runtimes.iter().map(|r| &r.artifact))
+        {
+            artifacts::fetch(artifact, &self.cache, log, progress).await?;
         }
         Ok(())
     }
 
-    fn cached(&self, sha: &str) -> Result<PathBuf> {
+    async fn cached(&self, sha: &str) -> Result<PathBuf> {
         if sha.len() != 64 || !sha.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err("invalidManifest");
         }
         let file = self.cache.join(sha);
-        if artifacts::digest(&file)? != sha {
+        if artifacts::digest(&file).await? != sha {
             return Err("digestMismatch");
         }
         Ok(file)
     }
 
     async fn apply_file(&self, artifact: &Artifact, files: &Path, binary: &Path) -> Result<()> {
-        let archive = self.cached(&artifact.sha256)?;
+        let archive = self.cached(&artifact.sha256).await?;
         match artifact.install.as_ref().ok_or("unsupportedTarget")? {
             InstallFile::CopyExecutable => {
-                let mut dst = fs::File::create_new(binary).map_err(|_| "artifactWrite")?;
+                let mut dst = fs::File::create_new(binary).map_err(artifacts::write_error)?;
                 std::io::copy(
                     &mut fs::File::open(archive).map_err(|_| "artifactRead")?,
                     &mut dst,
                 )
-                .map_err(|_| "artifactWrite")?;
+                .map_err(artifacts::write_error)?;
             }
             InstallFile::ExtractExecutable { member } => {
                 if member.len() > 255
@@ -224,10 +306,40 @@ impl Installation {
     }
 
     pub async fn install(&self, log: &Diagnostics) -> Result<()> {
-        if self.detected()? {
+        let _guard = self.lock()?;
+        if self.detected().await? {
             return Ok(());
         }
-        let parent = self.store.parent().ok_or("artifactWrite")?;
+        if self.target.kind == "desktop" {
+            desktop::change(&self.search, &self.target, None).await?;
+            return self.require_compatible().await;
+        }
+        if self.search.system && self.target.lifecycle.is_some() {
+            fs::write(self.terminal_journal(), self.target.product.as_bytes())
+                .map_err(|_| "terminalEntry")?;
+        }
+        if self.uses_system_installer() {
+            self.fresh_cli().await?;
+            self.bind_instance().await?;
+            return Ok(());
+        }
+        if self.target.lifecycle.is_some() && !self.channel_enabled("managed") {
+            return Err("updateUnavailable");
+        }
+        self.prepare_store(&self.store, None, log).await?;
+        if self.search.system && self.channel_enabled("managed") {
+            self.bind_instance().await?;
+        }
+        Ok(())
+    }
+
+    async fn prepare_store(
+        &self,
+        destination: &Path,
+        previous: Option<&Client>,
+        log: &Diagnostics,
+    ) -> Result<()> {
+        let parent = destination.parent().ok_or("artifactWrite")?;
         fs::create_dir_all(parent).map_err(|_| "artifactWrite")?;
         let stage = tempfile::tempdir_in(parent).map_err(|_| "artifactWrite")?;
         let files = stage.path().join("files");
@@ -243,7 +355,7 @@ impl Installation {
         }
         artifacts::executable(&binary)?;
         let probe = tempfile::tempdir().map_err(|_| "artifactWrite")?;
-        let mut cmd = self.command(&files, probe.path(), None)?;
+        let mut cmd = self.version_command(&files, probe.path());
         cmd.arg("--version");
         let output = run_probe(cmd, Duration::from_secs(25), log, &self.last_probe).await?;
         if !output
@@ -254,7 +366,25 @@ impl Installation {
         }
         fs::write(stage.path().join("digest"), artifacts::tree_hash(&files)?)
             .map_err(|_| "artifactWrite")?;
-        fs::rename(stage.path(), &self.store).map_err(|_| "artifactWrite")?;
+        fs::write(stage.path().join("client.json"),json!({"product":self.target.product,"kind":self.target.kind,"version":self.target.version}).to_string()).map_err(|_|"artifactWrite")?;
+        let current = self.discover().await?;
+        if self.compatible(current.as_ref()) == Ok(true) {
+            return Ok(());
+        }
+        if current.as_ref() != previous {
+            return Err("instanceChanged");
+        }
+        if previous.is_some() {
+            let backup = destination.with_extension(format!("{}.previous", self.platform));
+            fs::rename(destination, &backup).map_err(|_| "updaterBlocked")?;
+            if fs::rename(stage.path(), destination).is_err() {
+                fs::rename(&backup, destination).map_err(|_| "managedRecovery")?;
+                return Err("artifactWrite");
+            }
+            fs::remove_dir_all(backup).map_err(|_| "managedRecovery")?;
+        } else {
+            fs::rename(stage.path(), destination).map_err(|_| "artifactWrite")?;
+        }
         Ok(())
     }
 
@@ -267,18 +397,7 @@ impl Installation {
     }
 
     pub fn protocols(&self) -> Vec<&str> {
-        let connection = &self.target.connection;
-        let mut protocols = vec![connection.protocol.as_str()];
-        if self.platform == "gemini" {
-            protocols.extend(
-                connection
-                    .fallback_protocols
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|p| matches!(*p, "openai-responses" | "openai-completions")),
-            );
-        }
-        protocols
+        vec![&self.target.connection.protocol]
     }
 
     pub fn bind(&self, model: &str, protocol: &str) -> Result<()> {
@@ -289,44 +408,16 @@ impl Installation {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn configure(&self) -> Result<()> {
-        let home = &self.profile;
-        fs::create_dir_all(home).map_err(|_| "profileWrite")?;
-        let model = self.model();
-        let base = &self.target.connection.base_url;
-        if self.platform == "gemini" && self.protocol() != "gemini" {
-            use std::io::Write;
-            let mut adapter = tempfile::NamedTempFile::new_in(home).map_err(|_| "profileWrite")?;
-            adapter
-                .write_all(GEMINI_BRIDGE.as_bytes())
-                .map_err(|_| "profileWrite")?;
-            adapter
-                .persist(home.join("gemini-bridge.mjs"))
-                .map_err(|_| "profileWrite")?;
-        }
-        match self.platform.as_str() {
-            "codex"=> {
-                let dir=home.join(".codex");
-                fs::create_dir_all(&dir).map_err(|_|"profileWrite")?;
-                let model=serde_json::to_string(&model).map_err(|_|"profileWrite")?;
-                let url=serde_json::to_string(base).map_err(|_|"profileWrite")?;
-                fs::write(dir.join("config.toml"),format!("model = {model}\nmodel_provider = \"token_matrix\"\n[model_providers.token_matrix]\nname = \"Token Matrix\"\nbase_url = {url}\nwire_api = \"responses\"\nenv_key = \"OPENAI_API_KEY\"\n"))
-            }
-            "claude"=> {
-                let dir=home.join(".claude");fs::create_dir_all(&dir).map_err(|_|"profileWrite")?;
-                fs::write(dir.join("settings.json"),json!({"model":model,"env":{"ANTHROPIC_BASE_URL":base}}).to_string())
-            }
-            "gemini"=> {
-                let dir=home.join(".gemini");fs::create_dir_all(&dir).map_err(|_|"profileWrite")?;
-                fs::write(dir.join("settings.json"),json!({"model":{"name":model},"security":{"auth":{"selectedType":"gemini-api-key"}}}).to_string())
-            }
-            _=>return Err("unsupportedTarget")
-        }.map_err(|_|"profileWrite")
+        self.prepare_config(None)
     }
 
-    fn command(&self, files: &Path, home: &Path, key: Option<&str>) -> Result<Command> {
-        let binary = files.join(self.bin_name());
-        let mut cmd = Command::new(binary);
+    fn version_command(&self, files: &Path, home: &Path) -> Command {
+        let mut cmd = Command::new(files.join(self.bin_name()));
+        if self.engine == "gemini" {
+            cmd.arg(files.join("package/bundle/gemini.js"));
+        }
         cmd.env_clear();
         for name in [
             "SystemRoot",
@@ -362,57 +453,37 @@ impl Installation {
             .env("USERPROFILE", home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .current_dir(home);
-        let base = &self.target.connection.base_url;
-        match self.platform.as_str() {
-            "gemini" => {
-                let protocol = self.protocol();
-                if key.is_some() && protocol != "gemini" {
-                    let path = home.join("gemini-bridge.mjs");
-                    if fs::read(&path).map_err(|_| "profileWrite")? != GEMINI_BRIDGE.as_bytes() {
-                        return Err("installedModified");
-                    }
-                    let mut bypass = std::env::var("no_proxy")
-                        .or_else(|_| std::env::var("NO_PROXY"))
-                        .unwrap_or_default();
-                    bypass.push_str(",127.0.0.1,localhost");
-                    cmd.env("NO_PROXY", &bypass)
-                        .env("no_proxy", &bypass)
-                        .arg("--use-env-proxy")
-                        .arg(path)
-                        .arg(protocol)
-                        .arg(base)
-                        .arg(self.model());
-                }
-                cmd.arg(files.join("package/bundle/gemini.js"))
-                    .env("GOOGLE_GEMINI_BASE_URL", base);
-                if let Some(key) = key {
-                    cmd.env("GEMINI_API_KEY", key);
-                }
-            }
-            "claude" => {
-                cmd.env("CLAUDE_CONFIG_DIR", home.join(".claude"))
-                    .env("ANTHROPIC_BASE_URL", base);
-                if let Some(key) = key {
-                    cmd.env("ANTHROPIC_AUTH_TOKEN", key);
-                }
-            }
-            "codex" => {
-                cmd.env("CODEX_HOME", home.join(".codex"));
-                if let Some(key) = key {
-                    cmd.env("OPENAI_API_KEY", key);
-                }
-            }
-            _ => return Err("unsupportedTarget"),
-        }
-        Ok(cmd)
+        cmd
     }
 
     pub async fn verify(&self, key: &str, log: &Diagnostics) -> Result<()> {
-        if !self.detected()? {
-            return Err("installedModified");
+        let instance = self.bound_instance().await?;
+        let cwd = if self.engine == "gemini" {
+            let home = self.user_home()?;
+            fs::create_dir_all(home).map_err(|_| "profileWrite")?;
+            tempfile::tempdir_in(home)
+        } else {
+            tempfile::tempdir()
         }
-        let cwd = tempfile::tempdir().map_err(|_| "profileWrite")?;
-        let mut cmd = self.command(&self.store.join("files"), &self.profile, Some(key))?;
+        .map_err(|_| "profileWrite")?;
+        let _lock = self.lock()?;
+        self.check_environment()?;
+        let applied = self.apply_config()?;
+        let mut active_key = if self.engine == "gemini" {
+            None
+        } else {
+            user_config::ActiveKey::bind(&self.platform, key)?
+        };
+        let mut binding = if self.engine == "gemini" {
+            let receipt = self.prepare_gemini_marker()?;
+            Some((
+                receipt,
+                self.gemini_binding(&instance, key, "prepare").await?,
+            ))
+        } else {
+            None
+        };
+        let mut cmd = self.normal_command(&instance)?;
         cmd.current_dir(cwd.path());
         let model = self.model();
         log.write(
@@ -426,7 +497,7 @@ impl Installation {
             ),
         );
         let prompt = "Reply with only the word OK.";
-        match self.platform.as_str() {
+        match self.engine {
             "codex" => {
                 cmd.args([
                     "exec",
@@ -442,8 +513,6 @@ impl Installation {
                 cmd.args([
                     "-p",
                     prompt,
-                    "--model",
-                    &model,
                     "--output-format",
                     "json",
                     "--tools",
@@ -461,14 +530,15 @@ impl Installation {
                     "[[rule]]\ntoolName = \"*\"\ndecision = \"deny\"\npriority = 999\n",
                 )
                 .map_err(|_| "profileWrite")?;
-                cmd.current_dir(empty_dir).arg("--policy").arg(policy);
+                cmd.current_dir(empty_dir)
+                    .env("GEMINI_CLI_TRUST_WORKSPACE", "true")
+                    .arg("--policy")
+                    .arg(policy);
                 cmd.args([
                     // 仅信任上方 tempdir 创建的探针目录。正常启动使用独立参数。
                     "--skip-trust",
                     "-p",
                     prompt,
-                    "--model",
-                    &model,
                     "--output-format",
                     "json",
                 ]);
@@ -477,7 +547,7 @@ impl Installation {
         }
         let output = run_probe(cmd, Duration::from_secs(90), log, &self.last_probe).await?;
         let nonempty = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
-        let valid = if self.platform == "codex" {
+        let valid = if self.engine == "codex" {
             let events = output
                 .lines()
                 .filter_map(|s| serde_json::from_str::<Value>(s).ok())
@@ -490,7 +560,7 @@ impl Installation {
                 })
         } else {
             let result: Value = serde_json::from_str(&output).map_err(|_| "probeResponse")?;
-            if self.platform == "gemini" {
+            if self.engine == "gemini" {
                 result["error"].is_null() && nonempty(&result["response"])
             } else {
                 result["type"] == "result"
@@ -502,19 +572,32 @@ impl Installation {
         if !valid {
             return Err("probeResponse");
         }
+        self.check_user_connection()?;
+        if let Some((receipt, process)) = binding.take() {
+            user_config::finish_binding(process).await?;
+            receipt.commit();
+        }
+        if let Some(active) = &mut active_key {
+            active.commit();
+        }
+        applied.commit();
+        self.pending_config.lock().unwrap().take();
         Ok(())
     }
 
-    pub fn launch(&self, key: &str, dir: Option<&Path>) -> Result<()> {
-        if !self.detected()? {
-            return Err("launch");
-        }
-        let mut cmd = self.command(&self.store.join("files"), &self.profile, Some(key))?;
+    pub async fn launch(&self, dir: Option<&Path>) -> Result<()> {
+        let instance = self.bound_instance().await?;
+        self.check_environment()?;
+        self.check_user_connection()?;
+        let mut cmd = self.normal_command(&instance)?;
         if let Some(path) = dir {
             if !path.is_absolute() || !path.is_dir() {
                 return Err("launch");
             }
             cmd.current_dir(path);
+        }
+        if self.target.kind == "desktop" {
+            return cmd.spawn().map(|_| ()).map_err(|_| "launch");
         }
         #[cfg(windows)]
         cmd.creation_flags(0x00000010);
@@ -525,11 +608,15 @@ impl Installation {
             terminal
                 .arg("-e")
                 .arg(spec.get_program())
-                .args(spec.get_args())
-                .env_clear();
+                .args(spec.get_args());
             for (k, v) in spec.get_envs() {
-                if let Some(v) = v {
-                    terminal.env(k, v);
+                match v {
+                    Some(v) => {
+                        terminal.env(k, v);
+                    }
+                    None => {
+                        terminal.env_remove(k);
+                    }
                 }
             }
             if let Some(cwd) = spec.get_current_dir() {
@@ -554,41 +641,16 @@ impl Installation {
                 value.to_str().ok_or("launch")?.replace('\'', "'\\''")
             ))
         }
-        let (secret, base_var) = match self.platform.as_str() {
-            "codex" => ("OPENAI_API_KEY", "CODEX_HOME"),
-            "claude" => ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"),
-            "gemini" => ("GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL"),
-            _ => return Err("launch"),
-        };
-        let mut body = String::from("#!/bin/sh\nset -eu\n/bin/rm -f -- \"$0\"\n");
-        body.push_str(&format!(
-            "cd {}\n",
-            quote(cmd.get_current_dir().ok_or("launch")?.as_os_str())?
-        ));
-        let mut env = String::new();
-        for (k, v) in cmd.get_envs() {
-            if let (Some(k), Some(v)) = (k.to_str(), v) {
-                if [
-                    "HOME",
-                    "USERPROFILE",
-                    "XDG_CONFIG_HOME",
-                    "CLAUDE_CONFIG_DIR",
-                    "NO_PROXY",
-                    "no_proxy",
-                    base_var,
-                ]
-                .contains(&k)
-                {
-                    env.push_str(&format!(" {k}={}", quote(v)?));
-                }
-            }
-        }
-        // 在新终端中从系统钥匙串取密钥，脚本仅包含固定服务名和平台名。
-        body.push_str(&format!("exec /usr/bin/env -i PATH=\"$PATH\" TERM=\"${{TERM:-xterm}}\"{env} /bin/sh -c 'set -e; {secret}=$(/usr/bin/security find-generic-password -s com.agentinit.app.setup.token-matrix.com -a {} -w); export {secret}; exec \"$@\"' sh {}",self.platform,quote(cmd.get_program())?));
+        let mut body = format!(
+            "#!/bin/sh\nset -eu\n/bin/rm -f -- \"$0\"\ncd {}\nexec {}",
+            quote(cmd.get_current_dir().ok_or("launch")?.as_os_str())?,
+            quote(cmd.get_program())?
+        );
         for arg in cmd.get_args() {
             body.push(' ');
             body.push_str(&quote(arg)?);
         }
+        fs::create_dir_all(&self.profile).map_err(|_| "launch")?;
         let mut script = tempfile::Builder::new()
             .prefix("launch-")
             .suffix(".command")

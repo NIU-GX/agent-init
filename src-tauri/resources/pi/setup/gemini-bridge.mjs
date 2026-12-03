@@ -1,6 +1,5 @@
 import { createServer } from "node:http";
-import { randomUUID } from "node:crypto";
-import { pathToFileURL } from "node:url";
+import { createHmac } from "node:crypto";
 
 // Gemini 的 type 枚举使用大写；属性名须保留原样。
 function schema(value) {
@@ -8,7 +7,8 @@ function schema(value) {
   if (!value || typeof value !== "object") return value;
   const out = { ...value };
   if (typeof out.type === "string") out.type = out.type.toLowerCase();
-  if (out.properties) out.properties = Object.fromEntries(Object.entries(out.properties).map(([k, v]) => [k, schema(v)]));
+  if (out.properties)
+    out.properties = Object.fromEntries(Object.entries(out.properties).map(([k, v]) => [k, schema(v)]));
   for (const key of ["items", "anyOf", "allOf", "oneOf"]) if (out[key]) out[key] = schema(out[key]);
   return out;
 }
@@ -16,7 +16,7 @@ function schema(value) {
 export function upstreamRequest(input, model, responses) {
   const messages = [];
   const pending = [];
-  const system = input.systemInstruction?.parts?.map(p => p.text).join("\n");
+  const system = input.systemInstruction?.parts?.map((p) => p.text).join("\n");
   if (system && !responses) messages.push({ role: "system", content: system });
   for (const turn of input.contents ?? []) {
     const role = turn.role === "model" ? "assistant" : "user";
@@ -27,15 +27,24 @@ export function upstreamRequest(input, model, responses) {
       if (typeof part.text === "string") {
         parts.push({ type: "text", text: part.text });
       } else if (part.inlineData?.mimeType?.startsWith("image/")) {
-        parts.push({ type: "image_url", image_url: { url: `data:${part.inlineData.mimeType};base64,${part.inlineData.data}` } });
+        parts.push({
+          type: "image_url",
+          image_url: { url: `data:${part.inlineData.mimeType};base64,${part.inlineData.data}` },
+        });
       } else if (part.functionCall) {
         const { name, args, id } = part.functionCall;
         const callId = id || `call_${messages.length}_${calls.length}`;
-        calls.push({ id: callId, type: "function", function: { name, arguments: JSON.stringify(args ?? {}) } });
+        calls.push({
+          id: callId,
+          type: "function",
+          function: { name, arguments: JSON.stringify(args ?? {}) },
+        });
         pending.push({ id: callId, name });
       } else if (part.functionResponse) {
         const result = part.functionResponse;
-        const index = pending.findIndex(call => result.id ? call.id === result.id : call.name === result.name);
+        const index = pending.findIndex((call) =>
+          result.id ? call.id === result.id : call.name === result.name,
+        );
         if (index < 0) throw new Error("unmatchedToolResult");
         const [call] = pending.splice(index, 1);
         messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result.response) });
@@ -44,34 +53,59 @@ export function upstreamRequest(input, model, responses) {
       }
     }
     if (parts.length || calls.length) {
-      const message = { role, content: parts.every(p => p.type === "text") ? parts.map(p => p.text).join("") : parts };
+      const message = {
+        role,
+        content: parts.every((p) => p.type === "text") ? parts.map((p) => p.text).join("") : parts,
+      };
       if (calls.length) message.tool_calls = calls;
       messages.push(message);
     }
   }
-  const declarations = (input.tools ?? []).flatMap(tool => tool.functionDeclarations ?? [])
-    .map(fn => ({ name: fn.name, description: fn.description, parameters: schema(fn.parametersJsonSchema ?? fn.parameters ?? { type: "object", properties: {} }) }));
+  const declarations = (input.tools ?? [])
+    .flatMap((tool) => tool.functionDeclarations ?? [])
+    .map((fn) => ({
+      name: fn.name,
+      description: fn.description,
+      parameters: schema(fn.parametersJsonSchema ?? fn.parameters ?? { type: "object", properties: {} }),
+    }));
   const body = { model, stream: true };
   if (responses) {
     body.store = false;
     body.instructions = system ?? "";
-    body.input = messages.flatMap(m => {
-      if (m.role === "tool") return [{ type: "function_call_output", call_id: m.tool_call_id, output: m.content }];
+    body.input = messages.flatMap((m) => {
+      if (m.role === "tool")
+        return [{ type: "function_call_output", call_id: m.tool_call_id, output: m.content }];
       const items = [];
-      if (m.content) items.push({ role: m.role, content: Array.isArray(m.content) ? m.content.map(p => p.type === "text" ? { type: "input_text", text: p.text } : { type: "input_image", image_url: p.image_url.url }) : m.content });
-      for (const call of m.tool_calls ?? []) items.push({ type: "function_call", call_id: call.id, ...call.function });
+      if (m.content)
+        items.push({
+          role: m.role,
+          content: Array.isArray(m.content)
+            ? m.content.map((p) =>
+                p.type === "text"
+                  ? { type: "input_text", text: p.text }
+                  : { type: "input_image", image_url: p.image_url.url },
+              )
+            : m.content,
+        });
+      for (const call of m.tool_calls ?? [])
+        items.push({ type: "function_call", call_id: call.id, ...call.function });
       return items;
     });
-    if (declarations.length) body.tools = declarations.map(fn => ({ type: "function", ...fn }));
+    if (declarations.length) body.tools = declarations.map((fn) => ({ type: "function", ...fn }));
   } else {
     body.messages = messages;
-    if (declarations.length) body.tools = declarations.map(fn => ({ type: "function", function: fn }));
+    if (declarations.length) body.tools = declarations.map((fn) => ({ type: "function", function: fn }));
   }
   if (input.generationConfig?.responseMimeType === "application/json") {
     const format = input.generationConfig.responseJsonSchema ?? input.generationConfig.responseSchema;
-    const descriptor = format ? { type: "json_schema", name: "result", schema: schema(format) } : { type: "json_object" };
+    const descriptor = format
+      ? { type: "json_schema", name: "result", schema: schema(format) }
+      : { type: "json_object" };
     if (responses) body.text = { format: descriptor };
-    else body.response_format = format ? { type: "json_schema", json_schema: { name: "result", schema: descriptor.schema } } : descriptor;
+    else
+      body.response_format = format
+        ? { type: "json_schema", json_schema: { name: "result", schema: descriptor.schema } }
+        : descriptor;
   }
   return body;
 }
@@ -82,9 +116,11 @@ function toolPart(id, name, args) {
 
 function responseParts(response) {
   if (response.error || response.status === "failed") throw new Error("upstreamFailure");
-  return (response.output ?? []).flatMap(item => item.type === "function_call"
-    ? [toolPart(item.call_id, item.name, item.arguments)]
-    : (item.content ?? []).filter(p => p.type === "output_text").map(p => ({ text: p.text })));
+  return (response.output ?? []).flatMap((item) =>
+    item.type === "function_call"
+      ? [toolPart(item.call_id, item.name, item.arguments)]
+      : (item.content ?? []).filter((p) => p.type === "output_text").map((p) => ({ text: p.text })),
+  );
 }
 
 async function* upstreamEvents(body) {
@@ -111,7 +147,10 @@ async function readReply(response, responses) {
     if (responses) return responseParts(value);
     const msg = value.choices?.[0]?.message;
     if (!msg) throw new Error("invalidReply");
-    return [...(msg.content ? [{ text: msg.content }] : []), ...(msg.tool_calls ?? []).map(c => toolPart(c.id, c.function.name, c.function.arguments))];
+    return [
+      ...(msg.content ? [{ text: msg.content }] : []),
+      ...(msg.tool_calls ?? []).map((c) => toolPart(c.id, c.function.name, c.function.arguments)),
+    ];
   }
   let text = "";
   let finished = false;
@@ -134,13 +173,16 @@ async function readReply(response, responses) {
     }
   }
   if (!finished) throw new Error("incompleteReply");
-  return [...(text ? [{ text }] : []), ...Array.from(calls.values(), c => toolPart(c.id, c.name, c.arguments))];
+  return [
+    ...(text ? [{ text }] : []),
+    ...Array.from(calls.values(), (c) => toolPart(c.id, c.name, c.arguments)),
+  ];
 }
 
-async function launch() {
-  const [protocol, gateway, model, entry, ...args] = process.argv.slice(2);
-  const key = process.env.GEMINI_API_KEY;
-  const localKey = randomUUID();
+// 单个本机协议适配器。每次请求由 Gemini 凭据库确认绑定仍有效。
+export function bridgeServer(binding, credentials, observe) {
+  const { protocol, gateway, model } = binding;
+  if (!["openai-responses", "openai-completions"].includes(protocol)) throw Error("unsupportedProtocol");
   const responses = protocol === "openai-responses";
   const route = new URL(responses ? "/v1/responses" : "/v1/chat/completions", gateway);
   const server = createServer(async (req, res) => {
@@ -148,9 +190,21 @@ async function launch() {
       res.writeHead(code, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: { code, message } }));
     };
+    let secrets;
+    try {
+      secrets = await credentials();
+    } catch {
+      return fail(403, "bindingRemoved");
+    }
+    const { localKey, key } = secrets;
+    if (req.method === "GET" && /^\/ready\/[a-f0-9-]{36}$/.test(req.url)) {
+      res.end(createHmac("sha256", localKey).update(req.url).digest("hex"));
+      return;
+    }
     if (req.method !== "POST" || req.headers["x-goog-api-key"] !== localKey) return fail(403, "forbidden");
     const path = req.url.split("?")[0];
-    if (!/^\/v1(?:beta)?\/models\/.+:(streamGenerateContent|generateContent)$/.test(path)) return fail(404, "unsupportedMethod");
+    if (!/^\/v1(?:beta)?\/models\/.+:(streamGenerateContent|generateContent)$/.test(path))
+      return fail(404, "unsupportedMethod");
     const cancel = new AbortController();
     res.on("close", () => cancel.abort());
     try {
@@ -162,16 +216,23 @@ async function launch() {
         chunks.push(chunk);
       }
       const body = upstreamRequest(JSON.parse(Buffer.concat(chunks).toString("utf8")), model, responses);
-      const upstream = await fetch(route, { method: "POST", redirect: "error",
+      const upstream = await fetch(route, {
+        method: "POST",
+        redirect: "error",
         headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
-        body: JSON.stringify(body), signal: AbortSignal.any([cancel.signal, AbortSignal.timeout(180_000)]) });
+        body: JSON.stringify(body),
+        signal: AbortSignal.any([cancel.signal, AbortSignal.timeout(180_000)]),
+      });
       if (!upstream.ok) {
         await upstream.body?.cancel();
         return fail(upstream.status, "upstream HTTP " + upstream.status);
       }
       const parts = await readReply(upstream, responses);
+      await observe(parts);
       if (!parts.length) return fail(502, "emptyReply");
-      const result = JSON.stringify({ candidates: [{ index: 0, finishReason: "STOP", content: { role: "model", parts } }] });
+      const result = JSON.stringify({
+        candidates: [{ index: 0, finishReason: "STOP", content: { role: "model", parts } }],
+      });
       const stream = path.endsWith(":streamGenerateContent");
       res.writeHead(200, { "Content-Type": stream ? "text/event-stream" : "application/json" });
       res.end(stream ? "data: " + result + "\n\n" : result);
@@ -179,12 +240,5 @@ async function launch() {
       if (!res.destroyed) fail(502, "protocolAdapterFailure");
     }
   });
-  await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
-  server.unref();
-  process.env.GEMINI_API_KEY = localKey;
-  process.env.GOOGLE_GEMINI_BASE_URL = "http://127.0.0.1:" + server.address().port;
-  process.argv = [process.execPath, entry, ...args];
-  await import(pathToFileURL(entry).href);
+  return server;
 }
-
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await launch();

@@ -26,6 +26,13 @@ test("平台目标按系统和架构绑定，拒绝多余参数或跨工具操�
         };
         const valid = { ...manifest, targets: [target] };
         validateManifest(valid, manifest.name);
+        const channel = kind === 'cli' ? 'npm' : { windows: 'winget', macos: 'homebrew', linux: 'flatpak' }[os];
+        const policy = { minimum: '1.1.0', maximum: '1.10.0', channels: [channel], ...(kind === 'desktop' &&
+          { desktop: { package: 'vendor.app', publisher: 'Vendor', application: 'vendor.app', executable: 'App' } }) };
+        const withPolicy = lifecycle => ({ ...manifest, targets: [{ ...target, lifecycle }] });
+        validateManifest(withPolicy(policy), manifest.name);
+        for (const invalid of [{...policy, minimum:'2.0.0'}, {...policy, channels:['shell']}, {...policy, channels:[]}])
+          assert.throws(() => validateManifest(withPolicy(invalid), manifest.name));
         for (const bad of [
           { ...valid, schemaVersion: 7 }, { ...valid, version: "../other" },
           { ...valid, steps: [...valid.steps, "shell"] }, { ...valid, targets: [target, target] },
@@ -51,6 +58,7 @@ test("签名目录绑定实际包字节，受损的索引或包无法通过校�
   const temp = await mkdtemp(join(tmpdir(), "setup-skill-test-"));
   const output = join(temp, "release");
   try {
+    await assert.rejects(packageSkills(bundles, { output, revision: 1, minHostVersion: '0.1.1', privateKey }), /0\.1\.4/);
     await packageSkills(bundles, {
       output, revision: 1, minHostVersion: "1.0.0",
       privateKey: privateKey.export({ format: "pem", type: "pkcs8" }),

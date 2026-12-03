@@ -1,18 +1,32 @@
-mod artifacts;
 mod catalog;
+mod credential;
 mod diagnostics;
 mod http;
-mod install;
-#[cfg(test)]
-mod install_test;
+mod launch;
 mod models;
 mod pi;
 mod task;
 
+// 历史安装布局与用户配置的回归夹具，仅在测试构建中编译。
+#[cfg(test)]
+mod artifacts;
+#[cfg(test)]
+mod desktop;
+#[cfg(test)]
+mod discovery;
+#[cfg(test)]
+mod install;
+#[cfg(test)]
+mod install_test;
+#[cfg(test)]
+mod lifecycle_test;
+#[cfg(test)]
+#[path = "../tools/terminal.rs"]
+mod terminal;
+
 use catalog::{Index, MAX_RESPONSE, Platform, ResolvedSkill};
 use diagnostics::Diagnostics;
-use models::Models;
-use reqwest::{Client, StatusCode, Url};
+use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -20,7 +34,6 @@ use std::{collections::HashMap, sync::Arc};
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
-const MODELS_URL: &str = "https://token-matrix.com/v1/models";
 const PUBLIC_KEY: &str = include_str!(concat!(env!("OUT_DIR"), "/skill-public-key.pem"));
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -366,39 +379,32 @@ impl Setup {
         {
             return Err("invalidKey");
         }
-        let (status, bytes) = http::get(
+        let models = models::bootstrap(
+            &self.pi_binary,
+            platform,
+            &skill.target,
+            &credential,
             &self.log,
-            "models.http",
-            MODELS_URL,
-            self.client.get(MODELS_URL).bearer_auth(credential.as_str()),
         )
         .await?;
-        match status {
-            StatusCode::UNAUTHORIZED => return Err("invalidKey"),
-            StatusCode::FORBIDDEN => return Err("permission"),
-            StatusCode::TOO_MANY_REQUESTS => return Err("rateLimited"),
-            status if !status.is_success() => return Err("network"),
-            _ => {}
-        }
-        let models: Models = serde_json::from_slice(&bytes).map_err(|error| {
-            self.log.write(
-                "WARN",
-                "models.parse",
-                format_args!(
-                    "模型列表解析失败，分类={:?}，行={}，列={}",
-                    error.classify(),
-                    error.line(),
-                    error.column()
-                ),
-            );
-            "protocol"
-        })?;
-        let mut tried = Vec::new();
+        let mut startup = models.startup.iter();
         let mut last_failure = None;
         let (pi_model, workspace) = loop {
-            let model = models
-                .select_pi(platform, &skill.target, &credential, &self.log, &tried)
-                .map_err(|code| last_failure.unwrap_or(code))?;
+            let selected = startup.next().ok_or(last_failure.unwrap_or("noPiModel"))?;
+            let model = models::PiModel {
+                pi: &selected.model,
+                pi_api: &selected.api,
+            };
+            self.log.write(
+                "INFO",
+                "models.pi",
+                format_args!(
+                    "Pi 启动模型={}，协议={}，协议来源={}",
+                    models::diagnostic_name(model.pi, &credential),
+                    model.pi_api,
+                    selected.source
+                ),
+            );
             match pi::choose_client_model(
                 &self.pi_binary,
                 &skill,
@@ -411,9 +417,8 @@ impl Setup {
             {
                 Ok(workspace) => break (model, workspace),
                 Err(code @ ("piInference" | "piInferenceTimeout" | "piChoice"))
-                    if tried.len() < 2 =>
+                    if startup.len() > 0 =>
                 {
-                    tried.push(model.pi);
                     last_failure = Some(code);
                     self.log.write(
                         "WARN",
@@ -426,18 +431,7 @@ impl Setup {
                 Err(code) => return Err(code),
             }
         };
-        let skill_dir = workspace.path().join(format!("setup-{platform}"));
-        let binding: Value = serde_json::from_slice(
-            &std::fs::read(skill_dir.join("client-model.json")).map_err(|_| "piWorkspace")?,
-        )
-        .map_err(|_| "piWorkspace")?;
-        let model = binding["model"].as_str().ok_or("piChoice")?.to_owned();
         let root = self.cache.parent().ok_or("storage")?.join("setup");
-        let profile = root
-            .join("profiles")
-            .join(workspace.path().file_name().ok_or("piWorkspace")?);
-        let installation =
-            install::Installation::new(skill.target, platform, model, &root, profile)?;
         self.log
             .write("INFO", "credentials.save", format_args!("写入系统密钥库"));
         key_entry(platform)?
@@ -449,12 +443,14 @@ impl Setup {
             format_args!("已保存到系统密钥库"),
         );
         let job = task::Job::new(
-            installation,
+            platform.into(),
+            skill.target,
+            root,
             workspace,
             pi_model.pi.into(),
             self.pi_binary.clone(),
             skill.bundle.instructions,
-            models.candidates(),
+            models.candidates,
             self.log.clone(),
         );
         self.jobs.lock().await.insert(platform.into(), job.clone());
@@ -486,6 +482,14 @@ fn fallback_platforms() -> Vec<Platform> {
         available: false,
     })
     .collect()
+}
+
+pub(crate) fn client_key_entry(platform: &str) -> Result<keyring::Entry> {
+    if !catalog::valid_id(platform) {
+        return Err("invalidKey");
+    }
+    keyring::Entry::new("com.agentinit.app.client.token-matrix.com", platform)
+        .map_err(|_| "storage")
 }
 
 fn key_entry(platform: &str) -> Result<keyring::Entry> {
@@ -598,7 +602,7 @@ pub async fn setup_execute(
             let _guard = setup.credential_change.lock().await;
             let job = setup.job(&task_id).await?;
             if matches!(job.status(), "failed" | "cancelled") {
-                job.start(load_key(&job.install.platform)?.ok_or("invalidKey")?);
+                job.start(load_key(&job.platform)?.ok_or("invalidKey")?);
             }
             Ok(job.snapshot())
         }
@@ -608,10 +612,7 @@ pub async fn setup_execute(
             if job.status() != "ready" {
                 return Err("launch");
             }
-            job.install.launch(
-                &load_key(&job.install.platform)?.ok_or("invalidKey")?,
-                directory.as_deref(),
-            )?;
+            job.launch(directory.as_deref()).await?;
             Ok(Value::Null)
         }
         Action::Start { platform, key } => setup
@@ -624,11 +625,33 @@ pub async fn setup_execute(
             }),
         Action::RemoveKey { platform } => {
             let _guard = setup.credential_change.lock().await;
+            let existing = setup.jobs.lock().await.get(&platform).cloned();
+            if let Some(job) = &existing {
+                job.cancel().await;
+            }
+            let root = setup.cache.parent().ok_or("storage")?.join("setup");
+            if !catalog::valid_id(&platform) {
+                return Err("unavailable");
+            }
+            std::fs::create_dir_all(&root).map_err(|_| "storage")?;
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(root.join(format!(".pi-{platform}.lock")))
+                .map_err(|_| "storage")?;
+            lock.try_lock().map_err(|_| "clientBusy")?;
+            if platform == "gemini" {
+                launch::remove_gemini_key(&setup.pi_binary, &root).await?;
+            }
+            match client_key_entry(&platform)?.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => (),
+                Err(_) => return Err("storage"),
+            }
             match key_entry(&platform)?.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => {
-                    if let Some(job) = setup.jobs.lock().await.remove(&platform) {
-                        job.cancel().await;
-                    }
+                    setup.jobs.lock().await.remove(&platform);
                     setup.log.write(
                         "INFO",
                         "credentials.remove",

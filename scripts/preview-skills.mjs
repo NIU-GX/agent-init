@@ -42,7 +42,7 @@ const server = createServer(async (request, response) => {
       const bundles = await readBundles();
       const identity = bundles.map(bundle => bundle.sha256).join(':');
       if (identity !== generation) { generation = identity; revision++; }
-      const index = createSkillIndex(bundles, { revision, minHostVersion: '0.1.0', privateKey: signingKey });
+      const index = createSkillIndex(bundles, { revision, minHostVersion: '0.1.4', privateKey: signingKey });
       for (const bundle of bundles) packages.set('/skills/packages/' + bundle.sha256 + '.json', bundle.bytes);
       return send(200, 'application/json', JSON.stringify(index));
     }
