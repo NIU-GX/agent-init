@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { strict as assert } from "node:assert";
 import { createHash, generateKeyPairSync, verify } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -82,5 +83,42 @@ test("签名目录绑定实际包字节，受损的索引或包无法通过校�
     assert.equal(verify(null, payload, publicKey, signature), false);
   } finally {
     await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("打包可选用随包 Skill 或签名服务器，标签发布使用同一规则", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bundle-skills-"));
+  const envFile = join(dir, "github-env");
+  const { version } = JSON.parse(await readFile("src-tauri/tauri.conf.json", "utf8"));
+  const { publicKey } = generateKeyPairSync("ed25519");
+  const pem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const url = "https://example.invalid/skills/index.json";
+  function configure(event: string, index: string, key: string) {
+    return spawnSync(process.execPath, [".github/scripts/configure-bundle.mjs"], {
+      encoding: "utf8",
+      env: {
+        ...process.env, RUNNER_TEMP: dir, GITHUB_ENV: envFile, GITHUB_EVENT_NAME: event,
+        GITHUB_REF_TYPE: "tag", GITHUB_REF_NAME: "v" + version,
+        SKILL_INDEX_URL: index, SKILL_PUBLIC_KEY_PEM: key,
+      },
+    });
+  }
+  try {
+    for (const event of ["workflow_dispatch", "push"]) {
+      const empty = configure(event, " ", "");
+      assert.equal(empty.status, 0, empty.stderr);
+      assert.match(empty.stdout, /随包 Skill/);
+    }
+    for (const [index, key] of [[url, ""], ["", pem], ["SKILL_INDEX_URL", pem], [url, "SKILL_PUBLIC_KEY_PEM"]]) {
+      assert.notEqual(configure("push", index, key).status, 0);
+    }
+    await assert.rejects(readFile(envFile), { code: "ENOENT" });
+    const remote = configure("push", url, pem);
+    assert.equal(remote.status, 0, remote.stderr);
+    const keyPath = join(dir, "skill-public-key.pem");
+    assert.equal(await readFile(keyPath, "utf8"), pem);
+    assert.equal(await readFile(envFile, "utf8"), `SKILL_INDEX_URL=${url}\nSKILL_PUBLIC_KEY_FILE=${keyPath}\n`);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

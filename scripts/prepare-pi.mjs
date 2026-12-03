@@ -40,11 +40,15 @@ async function prepare() {
     let archive = process.env.PI_ARCHIVE_FILE && resolve(process.env.PI_ARCHIVE_FILE);
     if (!archive) {
       archive = join(stage, 'archive');
-      const url = 'https://api.github.com/repos/earendil-works/pi/releases/assets/' + asset;
-      const download = spawnSync('curl', ['--proto', '=https', '--proto-redir', '=https', '-fsSL',
+      const extension = target.startsWith('windows-') ? 'zip' : 'tar.gz';
+      const urls = [
+        `https://github.com/earendil-works/pi/releases/download/v${version}/pi-${target}.${extension}`,
+        'https://api.github.com/repos/earendil-works/pi/releases/assets/' + asset,
+      ];
+      const downloaded = urls.some(url => spawnSync('curl', ['--proto', '=https', '--proto-redir', '=https', '-fsSL',
         '--retry', '2', '--connect-timeout', '10', '--max-time', '180', '-H', 'Accept: application/octet-stream',
-        '-o', archive, url], { stdio: 'inherit' });
-      if (download.status !== 0) throw new Error('Pi 下载失败，可用 PI_ARCHIVE_FILE 指定同版本官方压缩包');
+        '-o', archive, url], { stdio: 'inherit' }).status === 0);
+      if (!downloaded) throw new Error('Pi 下载失败，可用 PI_ARCHIVE_FILE 指定同版本官方压缩包');
     }
     const hash = createHash('sha256');
     for await (const chunk of createReadStream(archive)) hash.update(chunk);

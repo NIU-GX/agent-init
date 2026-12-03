@@ -21,11 +21,23 @@
 - **THEN** 开发日志 SHALL 记录启动模型调用名、协议来源、排序依据、已观察到的轮次与耗时、重试延时和受控错误线索。只有 429 线索时不得断言额度耗尽。客户端选模成功时单独记录其调用名。疑似凭据或不安全的名称须隐藏。
 
 ### Requirement: 桌面开发读取本地 Skill
-桌面开发启动且未指定发布配置时，宿主 SHALL 从仓库扫描 `skills/setup-*/manifest.json` 与对应的 `SKILL.md`，按当前系统与架构解析目标。发布构建 SHALL 仅使用受信发布配置。
+桌面开发启动且未指定发布配置时，宿主 SHALL 从仓库扫描 `skills/setup-*/manifest.json` 与对应的 `SKILL.md`，按当前系统与架构解析目标。未指定发布配置的安装包 SHALL 从应用资源目录读取随包 Skill。
 
 #### Scenario: 离线开发
 - **WHEN** 开发者未设置两个发布变量，启动桌面向导或刷新平台列表
 - **THEN** 从本地 Skill 读取平台与目标，开发日志记录本地来源，不请求远程索引；空目标清单仍可展示平台。
+
+#### Scenario: 默认构建可用的安装向导
+- **WHEN** 手动打包或发布版本标签，两个 Skill 变量都为空
+- **THEN** 安装包 SHALL 携带仓库内的平台清单和说明，在没有源码检出或索引服务器的设备上展示平台并解析安装目标。
+
+#### Scenario: 配置服务器
+- **WHEN** 同时提供有效 HTTPS 索引和 Ed25519 公钥
+- **THEN** 应用 SHALL 使用服务器目录和已验证缓存。校验失败遵循远程模式的错误处理。
+
+#### Scenario: 构建配置填写错误
+- **WHEN** Actions 只设置一项或提供无效地址、公钥
+- **THEN** 打包步骤 SHALL 指明配置错误并停止。
 
 ### Requirement: Cross-platform packaged agent
 系统 SHALL 在 Windows、macOS、Linux 安装包中分发可在对应系统及架构运行的现成 Agent，并提供相同的鼠标安装流程。用户无需另装 Agent 或开发运行时。
@@ -43,7 +55,7 @@
 - **THEN** 分别在 Windows、macOS、Linux 用打包后的应用分别完成 Codex、Claude、Gemini 三条链路（共九项），记录测试架构及实际结果；任一系统缺少结果时，三平台验收仍待完成。
 
 ### Requirement: Server-hosted skill updates
-系统 SHALL 从发布负责人指定的服务器自动获取目录与版本化 Skill，在验证发布签名、版本兼容性和内容摘要后启用更新。用户无需编辑发布配置、手动安装 Skill 或重新安装桌面应用。下载或更新 Skill 时不得发送用户的模型 API Key。
+启用服务器来源时，系统 SHALL 从发布负责人指定的服务器自动获取目录与版本化 Skill，在验证发布签名、版本兼容性和内容摘要后启用更新。用户无需编辑发布配置、手动安装 Skill 或重新安装桌面应用。下载或更新 Skill 时不得发送用户的模型 API Key。
 
 #### Scenario: 发布新版本
 - **WHEN** 负责人更新某平台的客户端类型、下载链接或配置步骤并发布兼容 Skill
@@ -69,7 +81,7 @@
 - **THEN** 标记该条目待适配，不自动更换产品或宣称已可使用。
 
 ### Requirement: Bounded skill execution
-Agent SHALL 仅在用户确认后执行从发布服务器获取、已通过校验、版本匹配且限定于所选目标的 Skill，使用当前用户权限。每项实际宿主操作必须通过后端校验。
+Agent SHALL 仅在用户确认后执行从当前构建选定的来源读取、已通过校验、版本匹配且限定于所选目标的 Skill，使用当前用户权限。每项实际宿主操作必须通过后端校验。
 
 #### Scenario: 平台 Skill 完成下载与密钥配置
 - **WHEN** 提交的 Key 已通过所选平台校验

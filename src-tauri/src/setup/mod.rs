@@ -38,26 +38,25 @@ const PUBLIC_KEY: &str = include_str!(concat!(env!("OUT_DIR"), "/skill-public-ke
 type Result<T> = std::result::Result<T, &'static str>;
 
 enum SkillSource {
-    #[cfg(all(dev, debug_assertions))]
     Local(PathBuf),
     Published(Url, Vec<u8>),
     Missing,
 }
 
 impl SkillSource {
-    fn configured(log: &Diagnostics, index_url: Option<&str>, key_pem: Option<&str>) -> Self {
-        #[cfg(all(dev, debug_assertions))]
+    fn configured(
+        log: &Diagnostics,
+        local_root: PathBuf,
+        index_url: Option<&str>,
+        key_pem: Option<&str>,
+    ) -> Self {
         if index_url.is_none() && key_pem.is_none() {
-            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .expect("desktop crate has a repository parent")
-                .join("skills");
             log.write(
                 "INFO",
                 "catalog.config",
-                format_args!("使用本地 Skill 目录 {}", root.display()),
+                format_args!("使用本地 Skill 目录 {}", local_root.display()),
             );
-            return Self::Local(root);
+            return Self::Local(local_root);
         }
         let url = index_url
             .and_then(|value| Url::parse(value).ok())
@@ -142,10 +141,19 @@ impl Setup {
             }
         }
         let client = http::client_builder().https_only(true).build()?;
+        #[cfg(all(dev, debug_assertions))]
+        let local_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../skills");
+        #[cfg(not(all(dev, debug_assertions)))]
+        let local_root = resources.join("skills");
         let source = SkillSource::configured(
             &log,
-            option_env!("SKILL_INDEX_URL"),
-            option_env!("SKILL_PUBLIC_KEY_FILE").map(|_| PUBLIC_KEY),
+            local_root,
+            option_env!("SKILL_INDEX_URL")
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            option_env!("SKILL_PUBLIC_KEY_FILE")
+                .filter(|s| !s.trim().is_empty())
+                .map(|_| PUBLIC_KEY),
         );
         Ok(Self {
             log: Arc::new(log),
@@ -181,7 +189,6 @@ impl Setup {
     }
 
     async fn refresh(&self) -> (Vec<Platform>, Option<&'static str>) {
-        #[cfg(all(dev, debug_assertions))]
         if let SkillSource::Local(root) = &self.source {
             return match catalog::local::platforms(root, &self.log) {
                 Ok(platforms) => (platforms, None),
@@ -300,7 +307,6 @@ impl Setup {
     }
 
     async fn target(&self, platform: &str) -> Result<ResolvedSkill> {
-        #[cfg(all(dev, debug_assertions))]
         if let SkillSource::Local(root) = &self.source {
             return catalog::local::target(root, platform, &self.log);
         }
@@ -678,7 +684,7 @@ mod tests {
 
     #[cfg(all(dev, debug_assertions))]
     #[tokio::test]
-    async fn desktop_dev_reads_local_skills_on_refresh_and_start() {
+    async fn reads_bundled_skills_on_refresh_and_resolves_local_targets() {
         use std::{fs, time::SystemTime};
 
         let nonce = SystemTime::now()
@@ -688,7 +694,20 @@ mod tests {
         let data =
             std::env::temp_dir().join(format!("agent-init-skills-{}-{nonce}", std::process::id()));
         let log = Diagnostics::new(&data);
-        let source = SkillSource::configured(&log, None, None);
+        let bundled = data.join("resources/skills");
+        let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../skills");
+        for platform in ["codex", "claude", "gemini"] {
+            let folder = format!("setup-{platform}");
+            fs::create_dir_all(bundled.join(&folder)).unwrap();
+            for file in ["manifest.json", "SKILL.md"] {
+                fs::copy(
+                    repository.join(&folder).join(file),
+                    bundled.join(&folder).join(file),
+                )
+                .unwrap();
+            }
+        }
+        let source = SkillSource::configured(&log, bundled, None, None);
         assert!(matches!(&source, SkillSource::Local(_)));
         let mut setup = Setup {
             source,
@@ -703,7 +722,11 @@ mod tests {
         let (list, warning) = setup.refresh().await;
         assert!(warning.is_none());
         for id in ["codex", "claude", "gemini"] {
-            assert!(list.iter().any(|platform| platform.id == id));
+            assert!(
+                list.iter()
+                    .any(|platform| platform.id == id && platform.available)
+            );
+            assert!(setup.target(id).await.is_ok());
         }
         let messages = fs::read_to_string(data.join("logs/setup.log")).unwrap();
         assert!(messages.contains("[catalog.local]"));
@@ -753,7 +776,12 @@ mod tests {
         assert!(setup.refresh().await.1.is_some());
         assert!(matches!(setup.target("example").await, Err("localRead")));
         assert!(matches!(
-            SkillSource::configured(&setup.log, Some("https://example.invalid"), None),
+            SkillSource::configured(
+                &setup.log,
+                data.join("skills"),
+                Some("https://example.invalid"),
+                None
+            ),
             SkillSource::Missing
         ));
         fs::remove_dir_all(data).unwrap();

@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
-#[cfg(all(dev, debug_assertions))]
 pub(super) mod local;
 
 pub const MAX_RESPONSE: usize = 1024 * 1024;
@@ -60,7 +59,6 @@ struct Manifest {
     schema_version: u32,
     name: String,
     platform: String,
-    #[cfg(all(dev, debug_assertions))]
     #[serde(default)]
     display_name: String,
     version: String,

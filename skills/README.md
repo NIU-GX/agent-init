@@ -84,6 +84,8 @@ node scripts/package-skills.mjs build <全新暂存目录> <索引修订号> <�
 
 索引信封的 `payload` 和 `signature` 均采用 Base64。宿主以预置 Ed25519 公钥对解码后的原始 payload 字节验签，然后解析索引、校验修订号、清单格式与最低兼容桌面版本。包路径相对于索引，摘要按完整包字节计算。验证后将 `manifest` 和 `instructions` 分别还原为任务私有 Skill 目录的 `manifest.json` 和 UTF-8 `SKILL.md`。同一任务始终固定同一个包摘要。
 
+未配置服务器时，安装包从应用资源目录的 `skills/` 加载构建时的清单与正文。需要独立更新 Skill 时，在打包前配置签名服务器。
+
 ## Pi 与宿主的边界
 
 平台 Skill 包含检测、安装、升级、用户配置和故障处理步骤。Pi 通过内置 read、write、edit 以及扩展的 run_command 在本机执行。fetch_artifact 按签名清单下载，connection_files 提供配置草稿和系统凭据引用，verify_client 临时应用草稿并用普通客户端验证连接。探针失败时扩展恢复本轮配置，探针通过后交给桌面端记录已验证的启动入口。桌面端管理目录信任、Pi 进程、系统密钥库、任务快照及窗口操作。
