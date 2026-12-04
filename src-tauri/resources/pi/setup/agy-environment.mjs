@@ -14,7 +14,9 @@ export function userEnvironment(before, after) {
   const subkey = fixture ? "Software\\AgentInitTests\\" + fixture : "Environment";
   const command = `
     $ErrorActionPreference='Stop'
-    $op=ConvertFrom-Json ([Console]::In.ReadLine())
+    [void][Reflection.Assembly]::LoadWithPartialName('System.Web.Extensions')
+    $json=[System.Web.Script.Serialization.JavaScriptSerializer]::new()
+    $op=$json.DeserializeObject([Console]::In.ReadLine())
     $names=@('GOOGLE_GEMINI_BASE_URL','GEMINI_API_KEY')
     $reg=if ($op.write) { [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($op.path) }
          else { [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($op.path) }
@@ -33,7 +35,7 @@ export function userEnvironment(before, after) {
         }
         try { for ($i=0;$i -lt 2;$i++) { if ($values[$i] -cne $op.after[$i]) { Set-Value $i $op.after[$i] } } }
         catch { for ($i=0;$i -lt 2;$i++) { Set-Value $i $values[$i] }; throw }
-      } else { [Console]::Write((ConvertTo-Json -Compress -InputObject $values)) }
+      } else { [Console]::Write($json.Serialize([string[]]$values)) }
     } finally { $reg.Dispose() }
     if ($op.write -and $op.path -ne 'Environment' -and !$op.after[0] -and !$op.after[1]) {
       [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey($op.path,$false)

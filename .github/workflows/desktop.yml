@@ -129,6 +129,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
+      max-parallel: ${{ inputs.live && 2 || 8 }}
       matrix:
         include: ${{ fromJSON(needs.verify.outputs.cases) }}
     runs-on: ${{ matrix.runner }}

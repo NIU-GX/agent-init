@@ -404,6 +404,10 @@ pub(super) async fn run_skill(job: &Job, key: &str) -> Result<()> {
         gateway,
         true,
     );
+    if job.platform == "antigravity" {
+        // 版本探测或模型请求都可能启动 agy 的自更新，安装期间保持已核验的制品。
+        command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+    }
     fs::write(dir.join("setup-context.json"), context.to_string()).map_err(|_| "piWorkspace")?;
     #[cfg(test)]
     {
@@ -463,6 +467,21 @@ pub(super) async fn run_skill(job: &Job, key: &str) -> Result<()> {
         let name = event["toolName"].as_str().unwrap_or("");
         let detail = &event["result"]["details"];
         match event["type"].as_str() {
+            Some("message_end") if event["message"]["stopReason"] == "error" => {
+                let (status, category) =
+                    error_hints(event["message"]["errorMessage"].as_str().unwrap_or(""));
+                job.log.write(
+                    "WARN",
+                    "skill.inference",
+                    format_args!("模型请求失败，状态={status:?}，分类={category}"),
+                );
+                match (status, category) {
+                    (Some(401), _) => return Err("probeAuth"),
+                    (Some(402), _) | (_, "额度不足") => return Err("probeQuota"),
+                    (Some(429), _) | (_, "请求受限") => cause = "rateLimited",
+                    _ => (),
+                }
+            }
             Some("extension_ui_request")
                 if event["method"] == "input" && event["title"] == "activate_credential" =>
             {

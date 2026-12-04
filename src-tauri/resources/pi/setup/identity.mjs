@@ -194,7 +194,7 @@ async function desktopEntry(ctx, program, signal) {
           "--verify",
           "--strict",
           "-R",
-          'anchor apple generic and certificate leaf[subject.OU] = "' + id.publisher + '"',
+          '=anchor apple generic and certificate leaf[subject.OU] = "' + id.publisher + '"',
           bundle,
         ],
         { signal },

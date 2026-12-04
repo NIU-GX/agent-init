@@ -92,7 +92,8 @@ def test_live(agent, executable, directory):
             logfile = app_data() / "logs/setup.log"
             if logfile.is_file():
                 for line in logfile.read_text(encoding="utf-8").splitlines():
-                    if " WARN [skill.cause] " in line or " WARN [skill.result] " in line:
+                    if any(tag in line for tag in (" WARN [skill.cause] ", " WARN [skill.result] ",
+                                                   " WARN [skill.inference] ", " INFO [skill.probe] ")):
                         print(line.replace(key, "***"), flush=True)
             source = Path(__file__).resolve().parents[2] / "src-tauri/src/setup/task.rs"
             reason = detail if detail and json.dumps(detail, ensure_ascii=False) in source.read_text(encoding="utf-8") else ""

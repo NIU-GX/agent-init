@@ -186,6 +186,7 @@ impl Job {
             "probeAuth" => "网关拒绝了这把 Key，请更换有效的 Token Matrix Key。",
             "probePermission" => "这把 Key 缺少客户端调用权限，请检查平台授权。",
             "probeQuota" => "这把 Key 的可用额度不足，请补充额度后重试。",
+            "rateLimited" => "模型服务暂时限制了请求频率，请稍后重试。",
             "probeModel" => "网关暂时无法提供已尝试的模型，请稍后重试。",
             "probeTransient" => "模型服务暂时无法连接，请稍后重试。",
             "probeRequest" => "安装助手已尝试其他配置，网关仍未接受连接。",

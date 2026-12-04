@@ -192,7 +192,7 @@ pub async fn find(search: &Search, target: &Target) -> Result<Option<Client>> {
                     let mut sign = Command::new("/usr/bin/codesign");
                     sign.args(["--verify", "--strict", "-R"])
                         .arg(format!(
-                            "anchor apple generic and certificate leaf[subject.OU] = \"{}\"",
+                            "=anchor apple generic and certificate leaf[subject.OU] = \"{}\"",
                             id.publisher
                         ))
                         .arg(&bundle);
