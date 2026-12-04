@@ -55,7 +55,8 @@ async function prepare() {
     if (hash.digest('hex') !== digest) throw new Error('Pi 压缩包 SHA-256 不匹配');
     const unpacked = join(stage, 'unpacked');
     await mkdir(unpacked);
-    const extract = spawnSync('tar', ['-xf', archive, '-C', unpacked], { stdio: 'inherit' });
+    const tar = process.platform === 'win32' ? join(process.env.SystemRoot, 'System32', 'tar.exe') : 'tar';
+    const extract = spawnSync(tar, ['-xf', archive, '-C', unpacked], { stdio: 'inherit' });
     if (extract.status !== 0) throw new Error('Pi 解包失败');
     const entries = await readdir(unpacked, { withFileTypes: true });
     const folder = entries.length === 1 && entries[0].isDirectory() ? join(unpacked, entries[0].name) : unpacked;
