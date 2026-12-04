@@ -1,13 +1,17 @@
+import { randomUUID } from "node:crypto";
+import { agyProfiles, environmentFile, profileBlock, userEnvironment } from "../../src-tauri/resources/pi/setup/agy-environment.mjs";
 // 在随包 Pi 的 Bun 运行时验证配置格式、客户端探针和移除凭据，使用隔离的用户目录。
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, writeFile, readFile, rm, rename, symlink, chmod, copyFile } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, rm, rename, symlink, chmod, copyFile, stat } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import {
   drafts,
+  restoreConfig,
+  removeAgyKey,
   prepareGemini,
   verifyClient,
   validateLaunch,
@@ -30,6 +34,8 @@ const profile = join(root, "home");
 for (const name of ["HOME", "USERPROFILE", "GEMINI_CLI_HOME"]) process.env[name] = profile;
 process.env.CODEX_HOME = join(profile, ".codex");
 process.env.TOKEN_MATRIX_API_KEY = key;
+delete process.env.GEMINI_API_KEY;
+delete process.env.GOOGLE_GEMINI_BASE_URL;
 const client = `
 import fs from "node:fs";
 import {join} from "node:path";
@@ -103,8 +109,18 @@ args = ["--client-credential","codex"]
   assert.ok(activated);
   assert.equal(Bun.TOML.parse(await readFile(active, "utf8")).theme, "dark");
   await validateLaunch(ctx, entry);
+  const installed = await readFile(active, "utf8");
+  const preparedAgain = await drafts(ctx, root);
+  await writeFile(preparedAgain.info.drafts[0], text);
+  await verifyClient(ctx, preparedAgain, { program: node, script }, undefined, async () => {});
   await writeFile(active, text.replace("fixture-model", "another-model"));
   await assert.rejects(validateLaunch(ctx, entry), /configConflict/);
+  await assert.rejects(restoreConfig(root, "codex"), /restoreConflict/);
+  assert.ok((await readFile(active, "utf8")).includes("another-model"));
+  await writeFile(active, installed);
+  await restoreConfig(root, "codex");
+  assert.equal(await readFile(active, "utf8"), 'theme = "dark"\n');
+  await assert.rejects(readFile(join(root, "connection-codex.saved")), { code: "ENOENT" });
 }
 async function checkGemini() {
   const ctx = context("gemini", "gemini");
@@ -166,6 +182,182 @@ async function checkGemini() {
   execFileSync(process.execPath, [remove, root], { env: { ...process.env, BUN_BE_BUN: "1" } });
   assert.deepEqual(JSON.parse(await readFile(vault, "utf8")), {});
   assert.equal(JSON.parse(await readFile(settings, "utf8")).security.auth.selectedType, undefined);
+  const envFile = join(profile, ".gemini/.env");
+  await rm(settings);
+  await rm(envFile);
+  const second = await drafts(ctx, root);
+  for (const [i, draft] of second.info.drafts.entries())
+    await writeFile(draft, await readFile(staged.info.drafts[i]));
+  await verifyClient(ctx, second, { program: node, script }, undefined, () => assert.fail());
+  const restore = () => execFileSync(process.execPath, [remove, root, "gemini", "restore"],
+    { env: { ...process.env, BUN_BE_BUN: "1" } });
+  const installedEnv = await readFile(envFile, "utf8");
+  await writeFile(envFile, "GOOGLE_GEMINI_BASE_URL=https://example.invalid\n");
+  assert.throws(restore, error => error.status === 2);
+  assert.ok((await readFile(vault, "utf8")).includes(key));
+  await writeFile(envFile, installedEnv);
+  await restore();
+  for (const path of [settings, envFile]) await assert.rejects(readFile(path), { code: "ENOENT" });
+  assert.deepEqual(JSON.parse(await readFile(vault, "utf8")), {});
+}
+async function checkAgyShells() {
+  if (windows) return;
+  const dir = join(root, "shell user's data");
+  const values = "https://example.invalid\nfixture-$-quoted-'Key\n";
+  await mkdir(dir);
+  await writeFile(environmentFile(dir), values, {mode: 0o600});
+  for (const shell of ["bash", "sh", "zsh", "fish"]) {
+    const program = Bun.which(shell);
+    if (!program) continue;
+    const env = { ...process.env, SHELL: program, HOME: dir, ZDOTDIR: dir, XDG_CONFIG_HOME: dir };
+    delete env.GEMINI_API_KEY;
+    delete env.GOOGLE_GEMINI_BASE_URL;
+    const paths = agyProfiles(env);
+    const profile = paths[0];
+    await mkdir(dirname(profile), {recursive: true});
+    await writeFile(profile, profileBlock(profile, dir));
+    const print = 'printf "%s\\n%s\\n" "$GOOGLE_GEMINI_BASE_URL" "$GEMINI_API_KEY"';
+    const args = shell === "sh" ? ["-c", '. "$HOME/.profile"; ' + print] :
+      shell === "fish" ? ["-c", print] : ["-ic", print];
+    const result = await execute(program, args, {env});
+    assert.equal(result.code, 0, shell);
+    assert.equal(result.stdout, values, shell);
+  }
+}
+async function checkAntigravity() {
+  const ctx = context("antigravity", "gemini");
+  ctx.target.product = "antigravity-cli";
+  const model = ctx.binding.model = "gemini-fixture";
+  const dir = join(profile, ".gemini", "antigravity-cli");
+  const settings = join(dir, "settings.json");
+  await mkdir(dir, { recursive: true });
+  if (windows) process.env.AGENT_INIT_TEST_AGY_REGISTRY = randomUUID();
+  else process.env.SHELL = "/bin/bash";
+  const before = JSON.stringify({ theme: "dark", modelProvider: "gemini" });
+  const config = join(profile, ".gemini", "config", "config.json");
+  const previous = JSON.stringify({ plugins: {}, gateway: { apiKey: "previous" } });
+  await mkdir(join(profile, ".gemini", "config"), { recursive: true });
+  await writeFile(config, previous);
+  await writeFile(settings, before);
+  const stage = await drafts(ctx, root);
+  const draft = await readFile(stage.info.drafts[0], "utf8");
+  assert.equal(JSON.parse(draft).modelProvider, "gemini");
+  assert.equal(stage.info.drafts.length, 1);
+  assert.ok(!draft.includes(key) && !draft.includes("previous"));
+  await assert.rejects(
+    verifyClient(ctx, stage, { program: node, script: fileURLToPath(import.meta.url) }),
+    /unknownSource/,
+  );
+  assert.equal(await readFile(settings, "utf8"), before);
+  const source = process.env.AGENT_INIT_TEST_AGY_BINARY;
+  if (!source) return;
+
+  const program = join(root, windows ? "agy.exe" : "agy");
+  await copyFile(source, program);
+  if (!windows) await chmod(program, 0o755);
+  let matches = 0;
+  let replyCorrectly = false;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      if (new URL(request.url).pathname !== "/v1beta/models/" + model + ":streamGenerateContent")
+        return new Response(null, { status: 404 });
+      assert.equal(request.headers.get("x-goog-api-key"), key);
+      const answer = (await request.text()).match(/Reply with only (OK-[\da-f]+)/)?.[1];
+      assert.ok(answer);
+      matches++;
+      const content = { role: "model", parts: [{ text: replyCorrectly ? answer : "incorrect" }] };
+      const body = JSON.stringify({ candidates: [{ content, finishReason: "STOP" }] });
+      return new Response("data: " + body + "\n\n", { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  ctx.binding.baseUrl = server.url.origin;
+  // 将真实 agy 的缓存与更新检查也隔离在测试目录和本地服务。
+  const replacements = {
+    APPDATA: profile,
+    LOCALAPPDATA: profile,
+    HTTPS_PROXY: server.url.origin,
+    HTTP_PROXY: server.url.origin,
+    NO_PROXY: "127.0.0.1,localhost",
+  };
+  const old = Object.fromEntries(Object.keys(replacements).map((name) => [name, process.env[name]]));
+  try {
+    Object.assign(process.env, replacements);
+    const version = await execute(program, ["--version"]);
+    assert.equal(version.code, 0);
+    ctx.target.version = version.stdout.trim();
+    ctx.target.artifact = { sha256: await digest(program), install: { operation: "copyExecutable" } };
+    const verify = async () => verifyClient(ctx, await drafts(ctx, root), { program }, undefined, () => assert.fail("不需要密钥助手"));
+    const launcher = windows ? join(root, "agy.ps1") : join(root, "terminal", "antigravity", "agy");
+    if (!windows) await mkdir(join(root, "terminal", "antigravity"), { recursive: true });
+    const oldLauncher = windows ? "\uFEFF# Token Matrix / Antigravity CLI\r\n" : "#!/bin/sh\n# Token Matrix / Antigravity CLI\n";
+    await writeFile(launcher, oldLauncher);
+    const bashrc = join(profile, ".bashrc");
+    if (!windows) {
+      await writeFile(bashrc, "# existing\n");
+      await chmod(bashrc, 0o640);
+    }
+    await assert.rejects(verify(), /probeResponse/);
+    assert.equal(await readFile(settings, "utf8"), before);
+    const rolledBack = JSON.parse(await readFile(config, "utf8"));
+    assert.deepEqual(rolledBack.gateway, JSON.parse(previous).gateway);
+    assert.equal(rolledBack.models, undefined);
+    assert.ok(!(await readFile(config, "utf8")).includes(key));
+    assert.equal(await readFile(launcher, "utf8"), oldLauncher);
+    if (windows) assert.equal(userEnvironment(), null);
+    else assert.equal(await readFile(bashrc, "utf8"), "# existing\n");
+
+    replyCorrectly = true;
+    const entry = await verify();
+    assert.equal(entry.model, model);
+    assert.deepEqual(JSON.parse(await readFile(settings, "utf8")), {
+      theme: "dark", modelProvider: "gemini",
+    });
+    const installed = JSON.parse(await readFile(config, "utf8"));
+    assert.deepEqual(installed.plugins, rolledBack.plugins);
+    assert.equal(installed.gateway.apiKey, "previous");
+    if (!windows) {
+      assert.equal((await stat(environmentFile(root))).mode & 0o777, 0o600);
+      assert.equal((await stat(bashrc)).mode & 0o777, 0o640);
+      assert.ok(!(await readFile(bashrc, "utf8")).includes(key));
+      process.env.SHELL = "/bin/zsh";
+    }
+    await validateLaunch(ctx, entry);
+    if (windows) await assert.rejects(readFile(launcher), { code: "ENOENT" });
+    const env = clientEnvironment();
+    env.PATH = (windows ? root : join(root, "terminal", "antigravity")) + delimiter + env.PATH;
+    delete env.GEMINI_API_KEY;
+    delete env.GOOGLE_GEMINI_BASE_URL;
+    const args = ["--model", "gemini-api://" + model, "-p", "Reply with only OK-abcd", "--output-format", "json", "--print-timeout", "30s"];
+    let cold;
+    if (windows) {
+      [env.GOOGLE_GEMINI_BASE_URL, env.GEMINI_API_KEY] = userEnvironment().split("\n");
+      cold = await execute("agy", args, { env, cwd: profile });
+    } else {
+      cold = await execute("/bin/bash", ["-c", '. "$HOME/.bashrc"; exec agy "$@"', "agy", ...args], { env, cwd: profile });
+    }
+    assert.equal(cold.code, 0, cold.stderr);
+    assert.equal(JSON.parse(cold.stdout).response.trim(), "OK-abcd");
+    assert.ok(matches >= 3);
+    await removeAgyKey(ctx.root);
+    if (windows) assert.equal(userEnvironment(), null);
+    else {
+      await assert.rejects(readFile(environmentFile(root)), { code: "ENOENT" });
+      assert.equal(await readFile(bashrc, "utf8"), "# existing\n");
+    }
+    await assert.rejects(readFile(join(root, "connection-antigravity.saved")), { code: "ENOENT" });
+    assert.ok(!(await readFile(config, "utf8")).includes(key));
+    assert.deepEqual(JSON.parse(await readFile(config, "utf8")).plugins, installed.plugins);
+    ctx.target.artifact.sha256 = "0".repeat(64);
+    await assert.rejects(validateLaunch(ctx, entry), /unknownSource/);
+  } finally {
+    server.stop(true);
+    for (const [name, value] of Object.entries(old)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
 }
 async function checkPublicGemini() {
   const manifest = await Bun.file(new URL("../../skills/setup-gemini/manifest.json", import.meta.url)).json();
@@ -395,6 +587,8 @@ async function checkPublicGemini() {
 try {
   await checkCodex();
   await checkGemini();
+  await checkAgyShells();
+  await checkAntigravity();
   if (process.env.AGENT_INIT_TEST_PUBLIC_GEMINI === "1") await checkPublicGemini();
 } finally {
   for (let i = 0; ; i++) {

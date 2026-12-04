@@ -17,6 +17,10 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[features]
+# 仅 CI 测试包读取一次性 HTTPS 网关的证书。
+desktop-e2e = []
+
 [dependencies]
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
@@ -27,8 +31,6 @@ rustls = { version = "0.23", default-features = false }
 tokio = { version = "1", features = ["sync", "macros", "rt", "time", "process", "io-util", "fs"] }
 sha2 = "0.10"
 semver = "1"
-base64 = "0.22"
-ring = "0.17"
 zeroize = "1"
 tempfile = "3"
 tauri-plugin-dialog = "2"
@@ -41,10 +43,10 @@ flate2 = "1"
 tar = "0.4"
 
 [target.'cfg(windows)'.dependencies]
+winreg = "0.55"
 keyring = { version = "3", features = ["windows-native"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-winreg = "0.55"
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem"] }
 
 [target.'cfg(unix)'.dev-dependencies]

@@ -129,7 +129,7 @@ export default function (pi) {
         });
       return { ...result({ status: "ready" }, { verified: entry }), terminate: true };
     } catch (error) {
-      if (!signal?.aborted && ctx.platform !== "gemini") await context.ui.input("release_credential", "");
+      if (!signal?.aborted && !["gemini", "antigravity"].includes(ctx.platform)) await context.ui.input("release_credential", "");
       const cause = /^[A-Za-z][A-Za-z0-9]{1,40}$/.test(error.message) ? error.message : "probeResponse";
       return result(
         {
@@ -167,7 +167,7 @@ export default function (pi) {
   }
   tool(
     "verify_client",
-    "通过实际客户端的普通入口验收配置。program 为原生可执行文件绝对路径。Node 客户端传实际 node 和 npm 包声明的 script 入口。更换客户端模型时传候选编号。",
+    "通过实际客户端验收配置。Codex Desktop 提供桌面启动程序绝对路径，在 Linux 提供 flatpak 路径，适配器会验证同一桌面发行包中的运行时。Antigravity CLI 提供原生 agy 路径，保留 connection_files 生成的 Gemini API Key 模式 settings.json 草稿。Node 客户端传实际 node 和 npm 包声明的 script 入口。更换客户端模型时传候选编号。",
     {
       program: Type.String(),
       script: Type.Optional(Type.String()),

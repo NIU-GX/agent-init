@@ -20,19 +20,36 @@ async function desktop(page: Page, firstError?: string, delayed: string[] = [], 
           await new Promise<void>(resolve => Reflect.set(window, "resume:" + gate, resolve));
         }
         switch (action.type) {
-          case "catalog":
-            return { platforms: ["Codex", "Claude", "Gemini"].map(name => ({ id: name.toLowerCase(), name, available: true })) };
+          case "connect": {
+            if (action.key === "invalid") throw "invalidKey";
+            if (action.key === "example-key") sessionStorage.setItem("fixture-profile", "all");
+            if (action.key === "new-example-key") sessionStorage.setItem("fixture-profile", "gemini");
+            const profile = sessionStorage.getItem("fixture-profile");
+            if (!savedKey && !profile) return null;
+            const platforms = [
+              { id: "codex", family: "gpt", familyName: "GPT", tool: "Codex", kind: "desktop" },
+              { id: "claude", family: "claude", familyName: "Claude", tool: "Claude Code", kind: "cli" },
+              { id: "antigravity", family: "gemini", familyName: "Gemini", tool: "Antigravity CLI", kind: "cli" },
+            ].filter(item => profile !== "gemini" || item.family === "gemini");
+            return { platforms: platforms.map(p => ({ ...p, name: p.tool, available: true,
+              remembered: p.id === "codex" && !!localStorage.getItem("fixture-installed"),
+              canRestore: p.id === "codex" && !!localStorage.getItem("fixture-backup") })) };
+          }
           case "hasKey": return savedKey;
           case "removeKey": savedKey = false; return null;
-          case "task": return null;
+          case "task": return action.platform === "codex" && localStorage.getItem("fixture-installed")
+            ? task("ready", "verify", "已读取上次安装记录。") : null;
+          case "forgetInstallation": localStorage.removeItem("fixture-installed"); return null;
+          case "restoreConfig": localStorage.removeItem("fixture-installed"); localStorage.removeItem("fixture-backup"); return null;
           case "start":
-            if (action.platform !== "codex" || action.key !== "example-key") throw "invalidKey";
+            if (action.platform !== "codex" || !("family" in action) || action.family !== "gpt" || "key" in action) throw "invalidKey";
             if (rejectFirst && !refused) { refused = true; throw rejectFirst; }
             return upgrade ? task("running", "upgrade", "正在通过原安装渠道升级客户端。") : task("running", "download", "正在下载");
           case "snapshot":
-            return ++polls === 1
-              ? (upgrade ? task("failed", "upgrade", "请关闭占用中的客户端后重试。") : task("failed", "verify", "网关暂时不可用。"))
-              : task("ready", "verify", "已验证连接。");
+            if (++polls === 1) return upgrade ? task("failed", "upgrade", "请关闭占用中的客户端后重试。") : task("failed", "verify", "网关暂时不可用。");
+            localStorage.setItem("fixture-installed", "yes");
+            localStorage.setItem("fixture-backup", "yes");
+            return task("ready", "verify", "已验证连接。");
           case "retry": return task("running", "verify", "正在验证连接");
           case "launch": return null;
           default: throw new Error("Unexpected action");
@@ -42,68 +59,187 @@ async function desktop(page: Page, firstError?: string, delayed: string[] = [], 
   }, { rejectFirst: firstError, delayed, savedKey, upgrade });
 }
 
-test("首屏显示三平台，网页预览不能提交密钥", async ({ page }) => {
+async function connect(page: Page, key = "example-key") {
+  await page.getByLabel("API Key", { exact: true }).fill(key);
+  await page.getByRole("button", { name: /连接并查看平台/ }).click();
+}
+
+test("网页预览首屏显示密钥页且不能连接", async ({ page }) => {
   await page.goto("/");
-  await expect(page.locator(".platform-card")).toHaveCount(3);
-  await expect(page.getByText("选择安装平台", { exact: true })).toHaveCount(0);
-  await page.locator('[data-platform="gemini"]').click();
-  await expect(page.getByRole("heading", { name: "连接配置" })).toBeVisible();
-  await expect(page.locator(".config-name")).toHaveText("Gemini");
-  await expect(page.getByRole("button", { name: /开始安装/ })).toBeDisabled();
-  await page.getByRole("button", { name: /重选平台/ }).click();
-  await expect(page.locator('[data-platform="gemini"]')).toBeFocused();
+  await expect(page.locator(".platform-card")).toHaveCount(0);
+  await expect(page.getByLabel("API Key", { exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: /连接并查看平台/ })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "问题反馈" })).toHaveCount(0);
 });
 
-test("构建缺少安装配置时只显示用户提示", async ({ page }) => {
-  await page.addInitScript(() => {
-    Reflect.set(window, "isTauri", true);
-    Reflect.set(window, "__TAURI_INTERNALS__", {
-      invoke: async () => ({ platforms: [], message: "此版本暂不支持自动安装。", canRetry: false }),
-    });
-  });
+test("更换失败保留原连接，成功后按新权限显示平台，刷新自动恢复", async ({ page }) => {
+  await desktop(page);
   await page.goto("/");
-  await expect(page.getByText("此版本暂不支持自动安装。")).toBeVisible();
-  await expect(page.getByRole("button", { name: "重试" })).toHaveCount(0);
-  await expect(page.getByText(/日志|SKILL_INDEX_URL/)).toHaveCount(0);
+  await connect(page);
+  await expect(page.locator(".platform-card")).toHaveCount(3);
+  await page.getByRole("button", { name: "更换 API Key" }).click();
+  await connect(page, "invalid");
+  await expect(page.getByRole("alert")).toContainText("密钥无效");
+  await page.getByRole("button", { name: "取消更换" }).click();
+  await expect(page.locator(".platform-card")).toHaveCount(3);
+  await page.getByRole("button", { name: "更换 API Key" }).click();
+  await connect(page, "new-example-key");
+  await expect(page.locator(".platform-card")).toHaveCount(1);
+  await page.reload();
+  await expect(page.locator(".platform-card")).toHaveCount(1);
+  await expect(page.locator(".platform-name")).toHaveText("Gemini");
+  const card = page.locator(".platform-card");
+  await expect(card.locator("small")).toHaveText("Antigravity CLI");
+  await card.click();
+  await expect(page.locator(".config-name")).toHaveText("Gemini");
+  await expect(page.locator(".config-platform small")).toHaveText("Antigravity CLI");
+  await expect(page.locator("input[type=password]")).toHaveCount(0);
+});
+
+for (const hasLocal of [true, false]) {
+  test(`远程 Skill 获取失败，本地目标${hasLocal ? "可用时允许安装" : "缺失时显示原因"}`, async ({ page }) => {
+    await page.addInitScript((available: boolean) => {
+      Reflect.set(window, "isTauri", true);
+      Reflect.set(window, "__TAURI_INTERNALS__", {
+        invoke: async (_command: string, { action }: { action: { type: string } }) => {
+          if (action.type === "hasKey") return true;
+          if (action.type === "task") return null;
+          return { platforms: [{
+            family: "gpt", familyName: "GPT", tool: available ? "Codex" : "", kind: available ? "desktop" : null,
+            id: "codex", name: available ? "Codex" : "GPT",
+            available, skillSource: "local", unavailableReason: available ? null : "本地 Skill 尚未提供适用于本机的安装方案。",
+          }] };
+        },
+      });
+    }, hasLocal);
+    await page.goto("/");
+    await page.getByRole("button", { name: hasLocal ? /GPT.*Codex 桌面版/ : /GPT.*暂无可用安装方案/ }).click();
+    await expect(page.getByText(hasLocal ? /已选用本地 Skill/ : /本地 Skill 尚未提供/)).toBeVisible();
+    await expect(page.getByRole("button", { name: "移除此客户端密钥" })).toBeVisible();
+    await expect(page.getByRole("button", { name: /开始安装/ })).toBeEnabled({ enabled: hasLocal });
+    await expect(page.getByRole("button", { name: "问题反馈" })).toBeVisible();
+  });
+}
+
+test("等待安装十分钟可主动反馈，失败可重试并取得编号", async ({ page }) => {
+  await desktop(page, undefined, ["start.codex"]);
+  await page.clock.install();
+  await page.goto("/");
+  await connect(page);
+  await page.locator('[data-platform="codex"]').click();
+  await page.getByRole("button", { name: /开始安装/ }).click();
+  await page.clock.fastForward(599_000);
+  await expect(page.getByRole("button", { name: "反馈安装问题" })).toBeHidden();
+  await page.clock.fastForward(1000);
+  await page.getByRole("button", { name: "反馈安装问题" }).click();
+  await page.evaluate(() => {
+    const ipc = Reflect.get(window, "__TAURI_INTERNALS__");
+    const original = ipc.invoke.bind(ipc);
+    const reports: unknown[] = [];
+    Reflect.set(window, "reports", reports);
+    ipc.invoke = (command: string, args: { action: { type: string } }) => {
+      if (args.action.type !== "sendFeedback") return original(command, args);
+      reports.push(args.action);
+      if (reports.length === 1) throw "feedbackNetwork";
+      return "d321ab05-a290-4db5-a66a-d6f0ac0f874b";
+    };
+  });
+  await page.getByLabel("问题描述（可选）").fill("安装停在验证步骤");
+  await expect(page.getByRole("dialog").locator("input[type=password]")).toHaveCount(0);
+  await page.getByLabel("下载与安装", { exact: true }).check();
+  await page.getByLabel("客户端连接", { exact: true }).check();
+  await page.getByRole("button", { name: "发送反馈" }).click();
+  await expect(page.getByRole("alert")).toContainText("无法确认");
+  await page.getByRole("button", { name: "发送反馈" }).click();
+  await expect(page.getByRole("dialog")).toContainText("d321ab05-a290-4db5-a66a-d6f0ac0f874b");
+  const reports = await page.evaluate(() => Reflect.get(window, "reports"));
+  expect(reports).toHaveLength(2);
+  expect(reports[0]).toMatchObject({ platform: "codex", family: "gpt", stage: "preparing", description: "安装停在验证步骤" });
+  expect(reports[0].categories).toEqual(["下载与安装", "客户端连接"]);
+  expect(reports[0]).not.toHaveProperty("key");
+  expect(reports[0].elapsedSeconds).toBeGreaterThanOrEqual(600);
+  await page.getByRole("button", { name: "关闭" }).click();
+  await expect(page.getByRole("button", { name: "反馈安装问题" })).toBeVisible();
 });
 
 test("单次提交后跟随宿主进度，验证失败可重试且不会重复安装", async ({ page }) => {
   await desktop(page);
   await page.goto("/");
   await expect(page.getByText("正在读取安装信息…")).toBeHidden();
+  await connect(page);
   await page.locator('[data-platform="codex"]').click();
-  await page.getByLabel("API Key", { exact: true }).fill("example-key");
   await page.getByRole("button", { name: /开始安装/ }).click({ clickCount: 2 });
   await expect(page.getByText("已安装，连接未完成。网关暂时不可用。")).toBeVisible();
   await expect(page.getByRole("button", { name: /开始使用/ })).toBeHidden();
   await page.getByRole("button", { name: "重试", exact: true }).click();
   await expect(page.getByRole("heading", { name: "准备就绪" })).toBeVisible();
-  await expect(page.locator(".config-name")).toHaveText("Codex");
+  await expect(page.locator(".config-name")).toHaveText("GPT");
+  await expect(page.locator(".config-platform small")).toHaveText("Codex 桌面版");
   await page.getByRole("button", { name: /开始使用/ }).click();
   await expect(page.getByText("已打开客户端。")).toBeVisible();
   const calls: string[] = await page.evaluate(() => Reflect.get(window, "setupCalls"));
   expect(calls.filter(action => action === "start")).toHaveLength(1);
 });
 
+test("重启后直接打开客户端，删除记录后仍可单独还原配置", async ({ page }) => {
+  await desktop(page, undefined, [], true);
+  await page.goto("/");
+  await page.evaluate(() => {
+    localStorage.setItem("fixture-installed", "yes");
+    localStorage.setItem("fixture-backup", "yes");
+  });
+  await page.reload();
+  const client = page.locator('.platform-card[data-platform="codex"]');
+  await expect(client).toContainText("已安装");
+  await client.click();
+  await page.getByRole("button", { name: /开始使用/ }).click();
+  await expect(page.getByText("已打开客户端。")).toBeVisible();
+  expect(await page.evaluate(() => Reflect.get(window, "setupCalls"))).not.toContain("start");
+  await page.locator("details.settings summary").click();
+  await page.evaluate(() => {
+    const confirm = window.confirm;
+    window.confirm = (() => {
+      window.confirm = confirm;
+      return Promise.resolve(false);
+    }) as unknown as typeof window.confirm;
+  });
+  await page.getByRole("button", { name: "删除安装记录" }).click();
+  await expect(page.getByRole("button", { name: /开始使用/ })).toBeVisible();
+  expect(await page.evaluate(() => Reflect.get(window, "setupCalls"))).not.toContain("forgetInstallation");
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", { name: "删除安装记录" }).click();
+  await expect(page.getByText("已删除安装记录。")).toBeVisible();
+  await page.reload();
+  await expect(client).not.toContainText("已安装");
+  await client.click();
+  await expect(page.getByRole("button", { name: /开始安装/ })).toBeVisible();
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", { name: "还原连接配置" }).click();
+  await expect(page.getByText("已还原连接配置。")).toBeVisible();
+  await page.reload();
+  await client.click();
+  await expect(page.getByRole("button", { name: "还原连接配置" })).toHaveCount(0);
+});
+
 for (const [code, message] of [
   ["permission", "拒绝了读取模型列表"],
+  ["skillPermission", "没有读取此平台 Skill 的权限"],
   ["emptyModelList", "模型列表为空"],
   ["piChoice", "未能选出有效模型"],
   ["piInferenceTimeout", "选择模型超时"],
   ["piInference", "暂时无法调用模型"],
-  ["noPiModel", "没有安装助手可使用的模型"],
+  ["noPiModel", "需要可用的 GPT 模型"],
 ] as const) {
-  test(`模型错误 ${code} 保留平台并清空密钥输入`, async ({ page }) => {
+  test(`模型错误 ${code} 保留平台并允许重新准备`, async ({ page }) => {
     await desktop(page, code);
     await page.goto("/");
     await expect(page.getByText("正在读取安装信息…")).toBeHidden();
+    await connect(page);
     await page.locator('[data-platform="codex"]').click();
-    const field = page.getByLabel("API Key", { exact: true });
-    await field.fill("example-key");
     await page.getByRole("button", { name: /开始安装/ }).click();
     await expect(page.getByRole("alert")).toContainText(message);
-    await expect(page.locator(".config-name")).toHaveText("Codex");
-    await expect(field).toHaveValue("");
+    await expect(page.locator(".config-name")).toHaveText("GPT");
+    await expect(page.locator("input[type=password]")).toHaveCount(0);
   });
 }
 
@@ -118,7 +254,6 @@ test("外观随系统实时更新，手动选择立即生效并在刷新后保�
   await page.emulateMedia({ colorScheme: "dark" });
   await expect(root).not.toHaveCSS("background-color", light);
   const dark = await root.evaluate(el => getComputedStyle(el).backgroundColor);
-  await page.locator('[data-platform="codex"]').click();
   const field = page.getByLabel("API Key", { exact: true });
   await field.fill("example-key");
   await theme.click();
@@ -136,7 +271,6 @@ test("外观随系统实时更新，手动选择立即生效并在刷新后保�
 test("点击粘贴通过桌面接口填入密钥，空文本和读取失败保留原输入", async ({ page }) => {
   await desktop(page);
   await page.goto("/");
-  await page.locator('[data-platform="claude"]').click();
   const field = page.getByLabel("API Key", { exact: true });
   await expect(field).toBeEnabled();
   await page.evaluate(() => {
@@ -169,35 +303,33 @@ test("移除已保存密钥后直接回到平台卡片", async ({ page }) => {
   const card = page.locator('.platform-card[data-platform="codex"]');
   await card.click();
   page.once("dialog", dialog => dialog.accept());
-  await page.getByRole("button", { name: "移除本机密钥" }).click();
+  await page.getByRole("button", { name: "移除此客户端密钥" }).click();
   await expect(card).toBeFocused();
   await expect(page.getByRole("status")).toHaveCount(0);
   await card.click();
-  await expect(page.getByLabel("API Key", { exact: true })).toBeEnabled();
-  await expect(page.getByRole("button", { name: "使用已保存的密钥" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "开始安装" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "移除此客户端密钥" })).toHaveCount(0);
 });
 
 test("等待反馈随真实操作结束，返回平台后忽略旧响应", async ({ page }) => {
-  await desktop(page, undefined, ["catalog", "task.claude", "start.codex", "snapshot", "launch"]);
+  await desktop(page, undefined, ["connect", "task.claude", "start.codex", "snapshot", "launch"], true);
   const resume = async (gate: string) => {
     await page.waitForFunction(name => typeof Reflect.get(window, "resume:" + name) === "function", gate);
     await page.evaluate(name => Reflect.get(window, "resume:" + name)(), gate);
   };
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.goto("/");
-  await expect(page.getByRole("status")).toContainText("正在读取安装信息");
+  await expect(page.getByRole("status")).toContainText("正在检查已保存的密钥");
   await expect(page.locator(".spinner")).toHaveCSS("animation-name", "none");
-  await resume("catalog");
+  await resume("connect");
   await page.locator('[data-platform="claude"]').click();
   await expect(page.getByRole("status")).toContainText("正在读取平台状态");
   await page.getByRole("button", { name: "重选平台" }).click();
   await page.locator('[data-platform="codex"]').click();
-  const field = page.getByLabel("API Key", { exact: true });
-  await field.fill("example-key");
   await resume("task.claude");
-  await expect(field).toHaveValue("example-key");
+  await expect(page.locator(".config-name")).toHaveText("GPT");
   await page.getByRole("button", { name: "开始安装" }).click();
-  await expect(page.getByRole("button", { name: "正在验证密钥" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "正在准备安装" })).toBeDisabled();
   await resume("start.codex");
   const steps = page.getByRole("list", { name: "安装阶段" });
   await expect(steps.getByRole("listitem")).toHaveCount(5);
@@ -233,6 +365,7 @@ test("复用已安装客户端时下载和安装步骤一直保留在原位", as
       return invoke(command, args);
     };
   });
+  await connect(page);
   await page.locator('[data-platform="claude"]').click();
   const steps = page.getByRole("list", { name: "安装阶段" });
   const labels = ["检查设备", "下载安装包", "安装客户端", "配置密钥", "验证连接"];
@@ -246,9 +379,9 @@ test("复用已安装客户端时下载和安装步骤一直保留在原位", as
 test("自动升级显示原渠道进度，系统阻碍解除后可重试", async ({ page }) => {
   await desktop(page, undefined, ["snapshot"], false, true);
   await page.goto("/");
+  await connect(page);
   await page.locator('[data-platform="codex"]').click();
   await expect(page.getByText(/按需安装或升级/)).toBeVisible();
-  await page.getByLabel("API Key", {exact:true}).fill("example-key");
   await page.getByRole("button", {name:"开始安装"}).click();
   await expect(page.getByRole("heading", {name:"升级客户端"})).toBeVisible();
   const steps = page.getByRole("list", { name: "安装阶段" });
@@ -287,8 +420,8 @@ test("受管理升级显示真实下载进度，取消等待期间继续读取�
       }
     };
   });
+  await connect(page);
   await page.locator('[data-platform="codex"]').click();
-  await page.getByLabel("API Key", { exact: true }).fill("example-key");
   await page.getByRole("button", { name: "开始安装" }).click();
   await expect(page.getByRole("heading", { name: "下载安装包" })).toBeVisible();
   await expect(page.getByRole("progressbar")).toHaveAttribute("value", "1024");

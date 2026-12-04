@@ -12,6 +12,8 @@ dist
 dist-ssr
 playwright-report/
 test-results/
+desktop-diagnostics/
+__pycache__/
 *.local
 
 # 本地环境、凭据和签名材料

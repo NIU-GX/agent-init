@@ -24,7 +24,7 @@ async fn published_gemini_installs_and_verifies_in_a_fresh_directory() {
         .parent()
         .unwrap()
         .join("skills");
-    let skill = super::catalog::local::target(&sources, "gemini", &log).unwrap();
+    let skill = super::catalog::local::target(&sources, "gemini", "gemini-cli", "cli").unwrap();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
@@ -242,7 +242,7 @@ async fn official_pi_executes_skill_tool_until_verified() {
         "gpt-pi".into(),
         binary,
         instructions.into(),
-        vec![json!({"candidate":1,"model":"gpt-target"})],
+        vec![json!({"candidate":1,"model":"gpt-target","family":"gpt"})],
         Arc::new(Diagnostics::new(root.path())),
     );
     let server = serve_pi_steps(&listener, &product, job.workspace.path());
@@ -254,6 +254,47 @@ async fn official_pi_executes_skill_tool_until_verified() {
     .unwrap();
     assert_eq!(job.status(), "ready");
     assert!(home.join(".claude/settings.json").is_file());
+    let runtime = job.binary.clone();
+    drop(job);
+    let record = super::installed::Installed::load(root.path(), "claude")
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.snapshot("claude")["status"], "ready");
+    assert_eq!(record.family, "gpt");
+    record.entry.validate().unwrap();
+    assert!(
+        !fs::read_to_string(root.path().join("installed-claude.json"))
+            .unwrap()
+            .contains("example-test-only")
+    );
+    super::installed::forget(root.path(), "claude").unwrap();
+    assert!(
+        super::installed::Installed::load(root.path(), "claude")
+            .unwrap()
+            .is_none()
+    );
+    let settings = home.join(".claude/settings.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    doc["theme"] = json!("dark");
+    fs::write(&settings, doc.to_string()).unwrap();
+    let status = tokio::process::Command::new(&runtime)
+        .env("BUN_BE_BUN", "1")
+        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+        .arg(
+            runtime
+                .parent()
+                .unwrap()
+                .with_file_name("setup")
+                .join("remove-key.mjs"),
+        )
+        .arg(root.path())
+        .args(["claude", "restore"])
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success());
+    let restored: Value = serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
+    assert_eq!(restored, json!({"theme":"dark"}));
 }
 
 async fn serve_pi_steps(
@@ -385,7 +426,7 @@ async fn live_gemini_with_saved_profile() {
     let setup =
         super::Setup::new(data.into(), exe.parent().unwrap().parent().unwrap().into()).unwrap();
     let snapshot = setup
-        .start("gemini", None)
+        .start("gemini", "gemini", Some("cli"))
         .await
         .expect("启动真实 Gemini 安装任务");
     let job = setup.job(snapshot["id"].as_str().unwrap()).await.unwrap();

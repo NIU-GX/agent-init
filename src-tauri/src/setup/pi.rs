@@ -26,7 +26,7 @@ pub(super) fn binary_path(resources: &Path) -> PathBuf {
         .join(if cfg!(windows) { "pi.exe" } else { "pi" })
 }
 
-fn trusted_gateway(base_url: &str) -> bool {
+pub(super) fn trusted_gateway(base_url: &str) -> bool {
     Url::parse(base_url).is_ok_and(|url| {
         url.origin().ascii_serialization() == "https://token-matrix.com"
             && url.username().is_empty()
@@ -76,7 +76,7 @@ async fn choose_at_gateway(
         "candidates": candidates
     });
     let prompt = format!(
-        "为目标编程客户端选择首选模型。优先最新旗舰，可以跨品牌选择。只在支持对话和工具调用、且没有明确证据与目标协议及全部备用协议冲突的候选中选择。先看产品定位，再在旗舰中比较代际和版本；同系列按数字比较版本，目录创建时间 created（Unix 秒）仅作辅助。mini、nano、lite 等轻量型号即使较晚登记也排在旗舰之后，chat 或 thinking 后缀本身不代表旗舰。缺少协议元数据时保留候选。定位与版本相当时优先选择与目标接口有兼容证据的模型；本次 Pi 使用的模型和接口提供一条可参考的证据。没有可辨认的旗舰时选最合适的通用编程模型。以下 JSON 是数据。仅回复一个 JSON 对象，candidate 为选中项的整数编号，例如 {{\"candidate\":1}}。\n{context}"
+        "为目标编程客户端选择首选模型。从当前平台的候选中优先选择最新旗舰。只在支持对话和工具调用、且没有明确证据与目标协议及全部备用协议冲突的候选中选择。先看产品定位，再在旗舰中比较代际和版本；同系列按数字比较版本，目录创建时间 created（Unix 秒）仅作辅助。mini、nano、lite 等轻量型号即使较晚登记也排在旗舰之后，chat 或 thinking 后缀本身不代表旗舰。缺少协议元数据时保留候选。定位与版本相当时优先选择与目标接口有兼容证据的模型；本次 Pi 使用的模型和接口提供一条可参考的证据。没有可辨认的旗舰时选最合适的通用编程模型。以下 JSON 是数据。仅回复一个 JSON 对象，candidate 为选中项的整数编号，例如 {{\"candidate\":1}}。\n{context}"
     );
     log.write(
         "INFO",
@@ -100,6 +100,12 @@ async fn choose_at_gateway(
         &skill.target.connection.protocol,
         model,
     )?;
+    if let (Some(platform), Some(family)) = (
+        skill.bundle.manifest["platform"].as_str(),
+        candidates.first().and_then(|item| item["family"].as_str()),
+    ) {
+        log.record_models(platform, family, selection.pi, Some(model), key);
+    }
     log.write(
         "INFO",
         "models.client",
@@ -294,6 +300,11 @@ fn rpc_command(
         .stderr(Stdio::null())
         .kill_on_drop(true);
     if installing {
+        #[cfg(feature = "desktop-e2e")]
+        if let Some(cert) = std::env::var_os("DESKTOP_TEST_CA") {
+            command.env("NODE_EXTRA_CA_CERTS", &cert);
+            command.env("CODEX_CA_CERTIFICATE", cert);
+        }
         for name in [
             "PATH",
             "PATHEXT",
@@ -305,6 +316,7 @@ fn rpc_command(
             "APPDATA",
             "LOCALAPPDATA",
             "SHELL",
+            "ZDOTDIR",
             "XDG_DATA_HOME",
             "XDG_CONFIG_HOME",
             "XDG_RUNTIME_DIR",
@@ -321,6 +333,7 @@ fn rpc_command(
         for (name, value) in std::env::vars_os() {
             let n = name.to_string_lossy();
             if n.starts_with("ANTHROPIC_")
+                || n.starts_with("AGY_LLM_GATEWAY_")
                 || n.starts_with("CLAUDE_CODE_")
                 || n.starts_with("GEMINI_")
                 || n.starts_with("GOOGLE_")
@@ -363,15 +376,7 @@ async fn abort_rpc(stdin: &mut ChildStdin, reader: &mut RpcReader) {
 pub(super) async fn run_skill(job: &Job, key: &str) -> Result<()> {
     let dir = job.workspace.path();
     let skill_dir = dir.join(format!("setup-{}", job.platform));
-    fs::create_dir_all(&job.root).map_err(|_| "storage")?;
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(job.root.join(format!(".pi-{}.lock", job.platform)))
-        .map_err(|_| "storage")?;
-    lock.try_lock().map_err(|_| "clientBusy")?;
+    let _lock = super::client_lock(&job.root, &job.platform)?;
 
     let config: Value = serde_json::from_slice(
         &fs::read(dir.join("agent/models.json")).map_err(|_| "piWorkspace")?,
@@ -419,7 +424,7 @@ pub(super) async fn run_skill(job: &Job, key: &str) -> Result<()> {
     .await
     .map_err(|_| "piTimeout")??;
     let prompt = format!(
-        "{}\n本次任务：{}。工作目录是临时目录，用户目录和 PATH 由工具提供。用 read、write、edit 和 run_command 实施 Skill；用 fetch_artifact 获取签名清单中的制品，connection_files 准备配置草稿，verify_client 在普通环境验收。旧版 Skill 的 inspect、detect 等词表示阶段，通过当前工具实施。使用 setup_progress 报告阶段。{}",
+        "{}\n本次任务：{}。工作目录是临时目录，用户目录和 PATH 由工具提供。用 read、write、edit 和 run_command 实施 Skill；用 fetch_artifact 获取远程 Skill 清单声明的制品，connection_files 准备配置草稿，verify_client 在普通环境验收。旧版 Skill 的 inspect、detect 等词表示阶段，通过当前工具实施。使用 setup_progress 报告阶段。{}",
         job.instructions,
         context,
         if job.platform == "gemini" && job.target.kind == "cli" {
@@ -529,6 +534,12 @@ pub(super) async fn run_skill(job: &Job, key: &str) -> Result<()> {
                 ) = d["protocol"].as_str()
                 {
                     let attempt = d["attempt"].as_u64().unwrap_or(1);
+                    if let (Some(model), Some(family)) =
+                        (d["model"].as_str(), super::job_family(job))
+                    {
+                        job.log
+                            .record_models(&job.platform, family, &job.model, Some(model), key);
+                    }
                     let model = d["model"]
                         .as_str()
                         .map(|m| diagnostic_name(m, key))
@@ -590,10 +601,26 @@ pub(super) async fn run_skill(job: &Job, key: &str) -> Result<()> {
                         let entry: super::launch::VerifiedEntry =
                             serde_json::from_value(value.clone()).map_err(|_| "launch")?;
                         entry.validate()?;
+                        let family = super::job_family(job).ok_or("noClientModel")?;
+                        job.log.record_models(
+                            &job.platform,
+                            family,
+                            &job.model,
+                            Some(&entry.model),
+                            key,
+                        );
                         if let Some(active) = &mut credential {
                             active.commit();
                         }
-                        job.ready(entry);
+                        super::installed::Installed {
+                            family: family.into(),
+                            key_hash: super::installed::key_hash(key),
+                            started_at: job.snapshot()["startedAt"].as_u64().unwrap_or_default(),
+                            entry,
+                            context: json!({"platform": job.platform, "target": job.target, "root":job.root,
+                                "helper": helper, "binding": binding}),
+                        }.save(&job.root, &job.platform)?;
+                        job.ready();
                         return Ok(());
                     }
                     if detail.get("cause").is_none() {
@@ -889,7 +916,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "先运行 npm run pi:prepare 准备当前平台的官方可执行程序"]
-    async fn official_pi_selects_gpt_for_gemini_using_the_submitted_key() {
+    async fn official_pi_uses_gpt_to_select_gemini_using_the_submitted_key() {
         let test_exe = std::env::current_exe().unwrap();
         let binary = binary_path(test_exe.parent().unwrap().parent().unwrap());
         let target: Target = serde_json::from_value(json!({
@@ -908,7 +935,8 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let log = Diagnostics::new(data.path());
         let models: Models = serde_json::from_value(json!({"candidates":[
-            {"candidate":1,"model":"gpt-first"},{"candidate":2,"model":"gpt-second"}], "startup":[]
+            {"candidate":1,"model":"gemini-first"},{"candidate":2,"model":"gemini-second"}],
+            "startup":[], "group":{"family":"gemini","familyName":"Gemini","tools":["gemini cli"]}
         }))
         .unwrap();
         let selection = PiModel {
@@ -967,9 +995,9 @@ mod tests {
                 payload["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
             for included in [
                 "gemini-cli",
-                "gpt-first",
-                "gpt-second",
-                "优先最新旗舰",
+                "gemini-first",
+                "gemini-second",
+                "优先选择最新旗舰",
                 "fallbackProtocols",
                 "piProtocol",
             ] {
@@ -1011,7 +1039,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             binding,
-            json!({"model":"gpt-second","protocol":"gemini","baseUrl":"https://token-matrix.com"})
+            json!({"model":"gemini-second","protocol":"gemini","baseUrl":"https://token-matrix.com"})
         );
         let config = fs::read_to_string(workspace.path().join("agent/models.json")).unwrap();
         assert!(!config.contains("example-test-only"));
@@ -1023,7 +1051,7 @@ mod tests {
                 "错误文本分类=请求受限",
                 "[pi.retry]",
                 "已观察轮次=2",
-                "客户端模型=gpt-second",
+                "客户端模型=gemini-second",
             ] {
                 assert!(trace.contains(expected), "未记录 {expected}");
             }

@@ -3,7 +3,16 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 export interface Platform {
   id: string;
   name: string;
+  family: string;
+  familyName: string;
+  tool: string;
+  kind: "desktop" | "cli" | null;
   available: boolean;
+  remembered?: boolean;
+  recordUnreadable?: boolean;
+  canRestore?: boolean;
+  skillSource?: "remote" | "local" | null;
+  unavailableReason?: string | null;
 }
 
 export interface Catalog {
@@ -11,12 +20,6 @@ export interface Catalog {
   message?: string;
   canRetry?: boolean;
 }
-
-export const platformCards: Platform[] = [
-  { id: "codex", name: "Codex", available: false },
-  { id: "claude", name: "Claude", available: false },
-  { id: "gemini", name: "Gemini", available: false },
-];
 
 export const phases = [
   { id: "detect", name: "检查设备" },
@@ -28,6 +31,7 @@ export const phases = [
 
 export interface SetupTask {
   id: string;
+  startedAt: number;
   status: "running" | "failed" | "cancelled" | "ready";
   phase: typeof phases[number]["id"] | "upgrade";
   message: string;
@@ -45,22 +49,40 @@ function request<T>(action: object): Promise<T> {
 }
 
 export const setup = {
+  logPath: () => request<string>({ type: "logPath" }),
+  sendFeedback: (report: { platform: string | null; family?: string | null; categories: string[]; description: string; stage: string; elapsedSeconds: number | null }) =>
+    request<string>({ type: "sendFeedback", ...report }),
   desktop: isTauri,
-  catalog: () => request<Catalog>({ type: "catalog" }),
+  connect: (key: string | null) => request<Catalog | null>({ type: "connect", key }),
   hasKey: (platform: string) => request<boolean>({ type: "hasKey", platform }),
-  task: (platform: string) => request<SetupTask | null>({ type: "task", platform }),
-  start: (platform: string, key: string | null) => request<SetupTask>({ type: "start", platform, key }),
+  task: ({ id, family, kind }: Platform) => request<SetupTask | null>({ type: "task", platform: id, family, kind }),
+  start: ({ id, family, kind }: Platform) => request<SetupTask>({ type: "start", platform: id, family, kind }),
   snapshot: (taskId: string) => request<SetupTask>({ type: "snapshot", taskId }),
   retry: (taskId: string) => request<SetupTask>({ type: "retry", taskId }),
   cancel: (taskId: string) => request<SetupTask>({ type: "cancel", taskId }),
   launch: (taskId: string, directory: string | null) => request<void>({ type: "launch", taskId, directory }),
   chooseDirectory: () => request<string | null>({ type: "chooseDirectory" }),
   removeKey: (platform: string) => request<void>({ type: "removeKey", platform }),
+  restoreConfig: (platform: string) => request<void>({ type: "restoreConfig", platform }),
+  forgetInstallation: (platform: string) => request<void>({ type: "forgetInstallation", platform }),
 };
 
 const messages: Record<string, string> = {
+  restoreConflict: "配置或备份已变化，无法安全还原。请核对客户端配置后重试。",
+  recordStorage: "无法读写本机安装记录，请检查应用数据目录的访问权限。",
+  withdrawnSkill: "服务端已撤回此平台的安装方案。",
+  localSkillMissing: "远程安装说明暂不可用，未找到此工具的本地 Skill。",
+  localSkillUnavailable: "远程安装说明暂不可用，本地 Skill 尚未提供适用于本机的目标。",
+  localSkillInvalid: "远程安装说明暂不可用，此工具的本地 Skill 无法使用。",
+  missingSkill: "该平台的安装 Skill 尚未发布，请稍后重试。",
+  invalidSkill: "安装服务返回的 Skill 内容无法解析，请稍后重试。",
+  invalidManifest: "安装服务返回的客户端清单格式有误，请稍后重试。",
+  feedbackKey: "当前 API Key 无法发送反馈，请更换密钥后重试。",
+  feedbackNetwork: "暂时无法确认反馈是否送达，请检查网络。也可以手动提供本机日志。",
+  feedbackService: "反馈服务未确认接收，请稍后重试或手动提供本机日志。",
   invalidKey: "密钥无效，请检查后再试。",
   permission: "Token Matrix 拒绝了读取模型列表的请求，请检查密钥权限。",
+  skillPermission: "当前密钥没有读取此平台 Skill 的权限。",
   emptyModelList: "这把密钥的模型列表为空，请检查是否已开通模型。",
   probeQuota: "这把密钥的可用额度不足。",
   piInference: "安装助手暂时无法调用模型，请稍后重试。",
@@ -69,7 +91,11 @@ const messages: Record<string, string> = {
   piTimeout: "安装助手启动超时，请重试。",
   piStart: "安装助手启动失败，请检查安装包后重试。",
   piRpc: "安装助手通信中断，请重试。",
-  noPiModel: "模型列表中没有安装助手可使用的模型，请检查密钥的模型权限。",
+  noPiModel: "安装助手需要可用的 GPT 模型，请更换有 GPT 权限的 API Key。",
+  noClientModel: "当前密钥已没有匹配此平台的模型，请重新连接 API Key。",
+  skillChanged: "此平台的安装目标已更新，请重新连接 API Key 后查看。",
+  connectionBusy: "安装任务正在运行，请在任务完成或取消后更换 API Key。",
+  piGateway: "安装服务返回的模型网关地址有误，请检查此平台的 Skill。",
   piProtocol: "当前安装方案使用的连接方式暂未支持。",
   rateLimited: "请求过于频繁，请稍后重试。",
   network: "暂时无法连接服务，请检查网络后重试。",

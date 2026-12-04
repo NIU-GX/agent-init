@@ -2,6 +2,7 @@ use super::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -15,6 +16,8 @@ pub struct VerifiedEntry {
     pub args: Vec<String>,
     pub hashes: Vec<String>,
     pub model: String,
+    #[serde(default, rename = "probeHash", skip_serializing_if = "Option::is_none")]
+    pub probe_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -44,11 +47,10 @@ impl VerifiedEntry {
         Ok(())
     }
 
-    pub async fn check_connection(&self, binary: &Path, workspace: &Path) -> Result<()> {
+    pub async fn check_connection(&self, binary: &Path, context: &serde_json::Value) -> Result<()> {
         use tokio::io::AsyncWriteExt;
         let mut command = tokio::process::Command::new(binary);
         command
-            .current_dir(workspace)
             .env("BUN_BE_BUN", "1")
             .env_remove("NODE_OPTIONS")
             .env_remove("BUN_OPTIONS")
@@ -70,7 +72,10 @@ impl VerifiedEntry {
             .stdin
             .take()
             .ok_or("launch")?
-            .write_all(&serde_json::to_vec(self).map_err(|_| "launch")?)
+            .write_all(
+                &serde_json::to_vec(&serde_json::json!({"context":context, "verified":self}))
+                    .map_err(|_| "launch")?,
+            )
             .await
             .map_err(|_| "launch")?;
         if child.wait().await.map_err(|_| "launch")?.success() {
@@ -80,7 +85,12 @@ impl VerifiedEntry {
         }
     }
 
-    pub fn open(&self, directory: Option<&Path>, _workspace: &Path) -> Result<()> {
+    pub fn open(
+        &self,
+        directory: Option<&Path>,
+        _workspace: &Path,
+        agy_root: Option<&Path>,
+    ) -> Result<()> {
         self.validate()?;
         let cwd = directory
             .map(Path::to_owned)
@@ -92,10 +102,49 @@ impl VerifiedEntry {
         if !cwd.is_absolute() || !cwd.is_dir() {
             return Err("launch");
         }
-        let mut cmd = Command::new(&self.program);
-        cmd.args(self.script.iter())
-            .args(&self.args)
-            .current_dir(&cwd);
+        let mut args: Vec<OsString> = self
+            .script
+            .iter()
+            .map(|p| p.as_os_str().to_owned())
+            .collect();
+        args.extend(self.args.iter().map(OsString::from));
+        let program = self.program.as_path();
+        #[cfg(unix)]
+        let mut program = program;
+        if let Some(_root) = agy_root {
+            args.extend([
+                "--model".into(),
+                format!("gemini-api://{}", self.model).into(),
+            ]);
+            #[cfg(unix)]
+            {
+                // 桌面终端可能已经运行；从同一份受管环境读取本次连接。
+                let mut invocation: Vec<OsString> = vec![
+                    "-c".into(),
+                    r#"{ IFS= read -r GOOGLE_GEMINI_BASE_URL && IFS= read -r GEMINI_API_KEY; } < "$1" || exit 1
+export GOOGLE_GEMINI_BASE_URL GEMINI_API_KEY
+shift
+exec "$@""#.into(),
+                    "agy".into(), _root.join("antigravity-environment").into_os_string(),
+                    program.as_os_str().to_owned(),
+                ];
+                invocation.append(&mut args);
+                args = invocation;
+                program = Path::new("/bin/sh");
+            }
+        }
+        let mut cmd = Command::new(program);
+        #[cfg(windows)]
+        if agy_root.is_some() {
+            let registry = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+                .open_subkey("Environment")
+                .map_err(|_| "storage")?;
+            for name in ["GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"] {
+                let value: String = registry.get_value(name).map_err(|_| "storage")?;
+                cmd.env(name, value);
+            }
+        }
+        cmd.args(&args).current_dir(&cwd);
         if !self.desktop {
             #[cfg(windows)]
             {
@@ -105,11 +154,7 @@ impl VerifiedEntry {
             #[cfg(target_os = "linux")]
             {
                 cmd = Command::new("x-terminal-emulator");
-                cmd.current_dir(&cwd)
-                    .arg("-e")
-                    .arg(&self.program)
-                    .args(self.script.iter())
-                    .args(&self.args);
+                cmd.current_dir(&cwd).arg("-e").arg(program).args(&args);
             }
             #[cfg(target_os = "macos")]
             {
@@ -124,17 +169,16 @@ impl VerifiedEntry {
                     .suffix(".command")
                     .tempfile_in(_workspace)
                     .map_err(|_| "launch")?;
-                let args = self
-                    .script
+                let args = args
                     .iter()
-                    .map(|p| quote(p))
+                    .map(|arg| quote(Path::new(arg)))
                     .collect::<Result<Vec<_>>>()?
                     .join(" ");
                 writeln!(
                     file,
                     "#!/bin/sh\nset -eu\n/bin/rm -f -- \"$0\"\ncd {}\nexec {} {}",
                     quote(&cwd)?,
-                    quote(&self.program)?,
+                    quote(program)?,
                     args
                 )
                 .map_err(|_| "launch")?;
@@ -149,17 +193,26 @@ impl VerifiedEntry {
     }
 }
 
-pub async fn remove_gemini_key(binary: &Path, root: &Path) -> Result<()> {
-    if !root
-        .join("gemini-pi-binding.json")
-        .try_exists()
-        .map_err(|_| "storage")?
-        && !root
-            .join("gemini-native-binding")
-            .try_exists()
-            .map_err(|_| "storage")?
-    {
-        return Ok(());
+pub async fn clean_connection(
+    binary: &Path,
+    root: &Path,
+    platform: &str,
+    restore: bool,
+) -> Result<()> {
+    if !restore {
+        let (binding, recovery) = match platform {
+            "gemini" => ("gemini-pi-binding.json", "gemini-native-binding"),
+            "antigravity" => (
+                "antigravity-gateway-binding.json",
+                "connection-antigravity.pending",
+            ),
+            _ => return Err("storage"),
+        };
+        if !root.join(binding).try_exists().map_err(|_| "storage")?
+            && !root.join(recovery).try_exists().map_err(|_| "storage")?
+        {
+            return Ok(());
+        }
     }
     let mut command = tokio::process::Command::new(binary);
     command
@@ -174,6 +227,8 @@ pub async fn remove_gemini_key(binary: &Path, root: &Path) -> Result<()> {
                 .join("remove-key.mjs"),
         )
         .arg(root)
+        .arg(platform)
+        .arg(if restore { "restore" } else { "remove" })
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -186,6 +241,8 @@ pub async fn remove_gemini_key(binary: &Path, root: &Path) -> Result<()> {
         .map_err(|_| "storage")?;
     if status.success() {
         Ok(())
+    } else if status.code() == Some(2) {
+        Err("restoreConflict")
     } else {
         Err("storage")
     }

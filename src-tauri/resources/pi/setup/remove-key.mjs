@@ -105,16 +105,23 @@ async function remove() {
   delete env.NODE_PATH;
   const run = await execute(
     entry.program,
-    ["--input-type=module", "--eval", helper, "--", entry.script, "remove", settings],
+    ["--input-type=module", "--eval", helper, "--", entry.script, process.argv[4] === "restore" ? "restore" : "remove", settings],
     { env, timeout: 30000 },
   );
+  if (run.code === 2) throw Error("restoreConflict");
   if (run.code !== 0 || run.stdout.trim() !== "ready") throw Error("storage");
   if (entry.bridge) await rm(routeDirectory(root, entry.bridge.id), { recursive: true, force: true });
   await rm(fresh, { force: true });
   await rm(old, { force: true });
 }
 try {
-  await remove();
-} catch {
-  process.exitCode = 1;
+  if (process.argv[4] === "restore" && process.argv[3] !== "gemini") {
+    const { restoreConfig } = await import("./connection.mjs");
+    await restoreConfig(root, process.argv[3]);
+  } else if (process.argv[3] === "antigravity") {
+    const { removeAgyKey } = await import("./connection.mjs");
+    await removeAgyKey(root);
+  } else await remove();
+} catch (error) {
+  process.exitCode = ["configConflict", "restoreConflict"].includes(error.message) ? 2 : 1;
 }

@@ -3,7 +3,7 @@ import { createReadStream } from "node:fs";
 import { lstat, mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { digest, execute, fetchArtifact } from "./setup-runtime.mjs";
+import { artifactChecksum, digest, execute, fetchArtifact } from "./setup-runtime.mjs";
 
 const windows = process.platform === "win32";
 const names = { claude: "@anthropic-ai/claude-code", codex: "@openai/codex", gemini: "@google/gemini-cli" };
@@ -16,7 +16,8 @@ async function onPath(file, name) {
 async function checkedFile(file, artifact, cache, signal) {
   if (!artifact) throw Error("unknownSource");
   if (artifact.install.operation === "copyExecutable") {
-    if ((await digest(file)) !== artifact.sha256) throw Error("unknownSource");
+    const { algorithm, expected } = artifactChecksum(artifact);
+    if ((await digest(file, algorithm)) !== expected) throw Error("unknownSource");
     return;
   }
   if (artifact.install.operation !== "extractExecutable") throw Error("invalidManifest");
@@ -111,7 +112,8 @@ async function npmRegistered(platform, root, script, node, signal) {
   return false;
 }
 async function desktopEntry(ctx, program, signal) {
-  const id = ctx.target.lifecycle.desktop;
+  const id = ctx.target.lifecycle?.desktop;
+  if (!id) throw Error("desktopAdapterMissing");
   if (process.platform === "linux") {
     if (!(await onPath(program, "flatpak")) || id.application !== id.package) throw Error("unknownSource");
     const matches = [];
@@ -131,7 +133,7 @@ async function desktopEntry(ctx, program, signal) {
       version: matches[0].version,
     };
   }
-  if (basename(program).toLowerCase() !== id.executable.toLowerCase()) throw Error("unknownSource");
+  if (basename(program).toLowerCase() !== basename(id.executable).toLowerCase()) throw Error("unknownSource");
   if (windows) {
     const quote = (v) => "'" + v.replaceAll("'", "''") + "'";
     const source = ctx.target.lifecycle.channels[0];
@@ -146,7 +148,11 @@ async function desktopEntry(ctx, program, signal) {
       "if($rows.Count -ne 1 -or $rows[0].Publisher -ne " +
       quote(id.publisher) +
       " -or (Join-Path $rows[0].InstallLocation " +
-      quote(id.executable) +
+      quote(
+        ctx.target.product === "codex-desktop" && source === "msstore"
+          ? join("app", basename(id.executable))
+          : id.executable,
+      ) +
       ") -ne " +
       quote(program) +
       "){exit 1};" +
@@ -215,6 +221,29 @@ async function nativeNpmClient(ctx, program, signal) {
   return false;
 }
 
+// 调用方先核验桌面包身份，program 是已解析的 GUI 绝对路径。
+export async function codexDesktopProbe(program, os = process.platform) {
+  const resources = join(dirname(dirname(program)), "Resources");
+  const candidates = os === "win32"
+    ? [join(dirname(program), "resources", "codex.exe")]
+    : [
+        join(resources, "codex-cli", "CodexCLI.app", "Contents", "MacOS", "codex"),
+        join(resources, "codex"),
+      ];
+  for (const packaged of candidates) {
+    const info = await lstat(packaged).catch((error) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (!info) continue;
+    if (!info.isFile()) throw Error("unknownSource");
+    const probe = await realpath(packaged);
+    if (relative(packaged, probe) !== "") throw Error("unknownSource");
+    return { probe, probeHash: await digest(probe) };
+  }
+  throw Error("desktopAdapterMissing");
+}
+
 export async function identify(ctx, program, script, signal) {
   if (![program, ...(script ? [script] : [])].every(isAbsolute)) throw Error("clientEntry");
   program = await realpath(program);
@@ -224,7 +253,13 @@ export async function identify(ctx, program, script, signal) {
   if (ctx.target.kind === "desktop") {
     if (script) throw Error("unknownSource");
     desktop = await desktopEntry(ctx, program, signal);
+    if (ctx.target.product === "codex-desktop" && process.platform !== "linux") {
+      Object.assign(desktop, await codexDesktopProbe(program));
+    } else if (ctx.target.product === "codex-desktop") {
+      desktop.probeArgs = ["run", desktop.args[1], "--command=codex", ctx.target.lifecycle.desktop.application];
+    }
   } else if (script) {
+    if (ctx.platform === "antigravity") throw Error("unknownSource");
     const nodeName = windows ? "node.exe" : "node";
     if (basename(program).toLowerCase() !== nodeName) throw Error("unknownSource");
     if (!(await onPath(program, nodeName)))
@@ -254,6 +289,6 @@ export async function identify(ctx, program, script, signal) {
     script: script || null,
     desktop: ctx.target.kind === "desktop",
     ...desktop,
-    hashes: await Promise.all(files.map(digest)),
+    hashes: await Promise.all(files.map((file) => digest(file))),
   };
 }
