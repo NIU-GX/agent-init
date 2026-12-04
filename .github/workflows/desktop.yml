@@ -171,6 +171,7 @@ jobs:
           python -m pip install trustme==1.2.1 certifi
           if [[ "${{ matrix.agent }}" == codex ]]; then
             python -m pip install pyobjc-framework-Quartz
+            brew update
           fi
           images=(installer/*.dmg)
           test "${#images[@]}" = 1

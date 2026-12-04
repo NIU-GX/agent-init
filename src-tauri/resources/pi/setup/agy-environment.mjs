@@ -14,7 +14,7 @@ export function userEnvironment(before, after) {
   const subkey = fixture ? "Software\\AgentInitTests\\" + fixture : "Environment";
   const command = `
     $ErrorActionPreference='Stop'
-    $op=ConvertFrom-Json ([Console]::In.ReadToEnd())
+    $op=ConvertFrom-Json ([Console]::In.ReadLine())
     $names=@('GOOGLE_GEMINI_BASE_URL','GEMINI_API_KEY')
     $reg=if ($op.write) { [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($op.path) }
          else { [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($op.path) }
@@ -43,7 +43,7 @@ export function userEnvironment(before, after) {
   const write = after !== undefined;
   const result = spawnSync(join(process.env.SystemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe"),
     ["-NoProfile", "-NonInteractive", "-Command", command], {
-      input: JSON.stringify({ path: subkey, write, before: pair(before), after: pair(after) }),
+      input: JSON.stringify({ path: subkey, write, before: pair(before), after: pair(after) }) + "\n",
       encoding: "utf8", windowsHide: true, timeout: 20000,
     });
   if (result.status !== 0) throw Error(result.status === 2 ? "configConflict" : "storage");

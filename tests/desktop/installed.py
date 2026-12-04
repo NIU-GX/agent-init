@@ -88,7 +88,12 @@ def test_live(agent, executable, directory):
         ui = wait_for_ui(app, result)
         if ui.get("ready") is not True:
             # 只输出代码中定义的固定错误消息，不把线上响应或页面全文写入 Actions 日志。
-            detail = ui.get("detail") or ""
+            detail = (ui.get("detail") or "").removeprefix("已安装，连接未完成。")
+            logfile = app_data() / "logs/setup.log"
+            if logfile.is_file():
+                for line in logfile.read_text(encoding="utf-8").splitlines():
+                    if " WARN [skill.cause] " in line or " WARN [skill.result] " in line:
+                        print(line.replace(key, "***"), flush=True)
             source = Path(__file__).resolve().parents[2] / "src-tauri/src/setup/task.rs"
             reason = detail if detail and json.dumps(detail, ensure_ascii=False) in source.read_text(encoding="utf-8") else ""
             raise RuntimeError(f"线上桌面流程失败，阶段：{ui.get('stage', '未知')}。{reason}")

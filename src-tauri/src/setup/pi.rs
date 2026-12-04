@@ -429,6 +429,8 @@ pub(super) async fn run_skill(job: &Job, key: &str) -> Result<()> {
         context,
         if job.platform == "gemini" && job.target.kind == "cli" {
             "Gemini CLI 首次直接调用 prepare_gemini 空参数，工具可复用已有安装并自动修复协议。"
+        } else if job.platform == "antigravity" {
+            "当前 agy 适配器使用 Gemini API Key 模式。connection_files 已准备好 modelProvider=gemini 的草稿，保留它；不要自行修改用户配置或凭据。取得已核实的原生 agy 路径后直接调用 verify_client；它使用本次绑定的模型、真实网关及系统用户环境完成验证。"
         } else {
             ""
         }
@@ -566,6 +568,28 @@ pub(super) async fn run_skill(job: &Job, key: &str) -> Result<()> {
                 }
             }
             Some("tool_execution_end") => {
+                if let Some(
+                    code @ ("storage"
+                    | "profileWrite"
+                    | "terminalEntry"
+                    | "connectionFilesRequired"
+                    | "configConflict"
+                    | "clientEntry"
+                    | "unknownSource"
+                    | "installedModified"
+                    | "versionMismatch"
+                    | "desktopAdapterMissing"
+                    | "geminiKeyGroup"
+                    | "probeAuth"
+                    | "probeModel"
+                    | "probePermission"
+                    | "probeResponse"
+                    | "processTimeout"
+                    | "clientExit"),
+                ) = detail["cause"].as_str()
+                {
+                    job.log.write("WARN", "skill.cause", format_args!("{code}"));
+                }
                 if let Some((tool, t)) = event["toolCallId"]
                     .as_str()
                     .and_then(|id| timings.remove(id))

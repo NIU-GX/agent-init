@@ -100,6 +100,33 @@ pub(in crate::setup) fn select(
         Ok((client, skill))
     });
     let (client, skill, source) = match result {
+        Ok((client, cli))
+            if client.id == "codex"
+                && cli.target.kind == "cli"
+                && cfg!(any(windows, target_os = "macos")) =>
+        {
+            // 历史线上清单提供独立 CLI；桌面平台应使用同包的 GUI 和运行时。
+            let bundle = remote.as_ref().map_err(|code| *code)?;
+            if bundle
+                .targets()?
+                .iter()
+                .any(|t| host_target(t) && matches_client(t, client.product, client.kind))
+            {
+                (
+                    client,
+                    bundle
+                        .clone()
+                        .resolve(client.id, client.product, client.kind)?,
+                    "remote",
+                )
+            } else {
+                (
+                    client,
+                    target(root, client.id, client.product, client.kind)?,
+                    "local",
+                )
+            }
+        }
         Ok((client, skill)) => (client, skill, "remote"),
         Err(
             code @ ("missingSkill" | "rateLimited" | "network" | "protocol" | "invalidManifest"

@@ -210,11 +210,23 @@ mod tests {
                 family_name: family.into(),
                 tools: vec![tool.into()],
             };
-            let (_, selected, source) = local::select(&remote, dir.path(), &group, &log).unwrap();
-            assert_eq!(source, "remote");
-            assert_eq!(selected.target.product, product);
-            assert_eq!(selected.target.kind, "cli");
-            assert_eq!(selected.target.version, version);
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../skills");
+            let (_, selected, source) = local::select(&remote, &root, &group, &log).unwrap();
+            if tool == "Codex" && cfg!(any(windows, target_os = "macos")) {
+                assert_eq!(
+                    (
+                        source,
+                        selected.target.product.as_str(),
+                        selected.target.kind.as_str()
+                    ),
+                    ("local", "codex-desktop", "desktop")
+                );
+            } else {
+                assert_eq!(source, "remote");
+                assert_eq!(selected.target.product, product);
+                assert_eq!(selected.target.kind, "cli");
+                assert_eq!(selected.target.version, version);
+            }
             response["platform"] = json!("other");
             assert!(decode_response(route, &serde_json::to_vec(&response).unwrap()).is_err());
         }
@@ -244,9 +256,13 @@ mod tests {
                 family_name: family.into(),
                 tools: vec![tool.into()],
             };
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../skills");
             let (_, skill, source) =
-                super::super::local::select(&remote, dir.path(), &group, &log).unwrap();
-            assert_eq!(source, "remote");
+                super::super::local::select(&remote, &root, &group, &log).unwrap();
+            assert!(
+                source == "remote"
+                    || (tool == "Codex" && skill.target.kind == "desktop" && source == "local")
+            );
             println!(
                 "{family} {} {} {}",
                 skill.target.product, skill.target.kind, skill.target.version
