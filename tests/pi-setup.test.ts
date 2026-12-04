@@ -4,9 +4,15 @@ import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } f
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { discoverPlatforms, rankModels } from "../src-tauri/resources/pi/setup/bootstrap.mjs";
+import { catalogError, discoverPlatforms, rankModels } from "../src-tauri/resources/pi/setup/bootstrap.mjs";
 import { fetchArtifact } from "../src-tauri/resources/pi/setup/setup-runtime.mjs";
 import { codexDesktopProbe } from "../src-tauri/resources/pi/setup/identity.mjs";
+
+test("模型目录把额度用完与其他 HTTP 400 区分开", () => {
+  assert.equal(catalogError(400, "当前 API Key 的额度已用完"), "probeQuota");
+  assert.equal(catalogError(400, "无效请求"), "network");
+  assert.equal(catalogError(401), "invalidKey");
+});
 
 test("macOS Codex Desktop 只选同包探针，兼容两种发行布局", async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "codex-desktop-")));

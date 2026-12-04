@@ -169,6 +169,12 @@ export function rankModels(rows, tool, family) {
   return { candidates, startup, group };
 }
 
+export function catalogError(status, body = "") {
+  if (status === 402 || status === 400 && /额度(?:已用完|不足|已耗尽)|余额不足|insufficient_quota/i.test(body))
+    return "probeQuota";
+  return { 401: "invalidKey", 403: "permission", 429: "rateLimited" }[status] ?? "network";
+}
+
 async function bootstrap(trace) {
   const { tool, family, key } = await new Response(Bun.stdin.stream()).json();
   const response = await fetch("https://token-matrix.com/v1/models", {
@@ -178,19 +184,21 @@ async function bootstrap(trace) {
   });
   trace.status = response.status;
   trace.headersMs = Date.now() - trace.started;
-  if (!response.ok)
-    throw Error({ 401: "invalidKey", 403: "permission", 429: "rateLimited" }[response.status] ?? "network");
+  if (!response.ok && response.status !== 400) throw Error(catalogError(response.status));
   const chunks = [];
   let size = 0;
   for await (const chunk of response.body) {
     size += chunk.length;
     trace.bytes = size;
+    if (!response.ok && size > 8192) throw Error("network");
     if (size > 1024 * 1024) throw Error("protocol");
     chunks.push(chunk);
   }
+  const body = Buffer.concat(chunks).toString();
+  if (!response.ok) throw Error(catalogError(response.status, body));
   let catalog;
   try {
-    catalog = JSON.parse(Buffer.concat(chunks).toString());
+    catalog = JSON.parse(body);
   } catch {
     throw Error("protocol");
   }
@@ -208,6 +216,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       "noPiModel",
       "noClientModel",
       "invalidKey",
+      "probeQuota",
       "permission",
       "rateLimited",
     ]);

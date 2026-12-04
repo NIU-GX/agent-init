@@ -28,6 +28,7 @@ async function drive({ agent, key }) {
     input.value = key;
     input.dispatchEvent(new Event("input", { bubbles: true }));
     (await waitFor("连接并查看平台", () => button("连接并查看平台"))).click();
+    await waitFor("读取模型目录", () => document.querySelector('section[aria-label="平台目录"]'));
     const card = await waitFor(agent, () => document.querySelector(`button.platform-card[data-platform="${agent}"]`));
     if (agent === "codex" && !card.innerText.includes("桌面版")) throw Error("目录未选中 Codex Desktop");
     card.click();

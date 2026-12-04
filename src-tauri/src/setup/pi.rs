@@ -406,7 +406,7 @@ pub(super) async fn run_skill(job: &Job, key: &str) -> Result<()> {
     );
     if job.platform == "antigravity" {
         // 版本探测或模型请求都可能启动 agy 的自更新，安装期间保持已核验的制品。
-        command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+        command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
     }
     fs::write(dir.join("setup-context.json"), context.to_string()).map_err(|_| "piWorkspace")?;
     #[cfg(test)]

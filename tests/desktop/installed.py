@@ -95,8 +95,11 @@ def test_live(agent, executable, directory):
                     if any(tag in line for tag in (" WARN [skill.cause] ", " WARN [skill.result] ",
                                                    " WARN [skill.inference] ", " INFO [skill.probe] ")):
                         print(line.replace(key, "***"), flush=True)
-            source = Path(__file__).resolve().parents[2] / "src-tauri/src/setup/task.rs"
-            reason = detail if detail and json.dumps(detail, ensure_ascii=False) in source.read_text(encoding="utf-8") else ""
+            root = Path(__file__).resolve().parents[2]
+            fixed_messages = (root / "src-tauri/src/setup/task.rs", root / "src/setup.ts")
+            known = detail and any(json.dumps(detail, ensure_ascii=False) in file.read_text(encoding="utf-8")
+                                   for file in fixed_messages)
+            reason = detail if known else ""
             raise RuntimeError(f"线上桌面流程失败，阶段：{ui.get('stage', '未知')}。{reason}")
         record = json.loads(receipt.read_text(encoding="utf-8"))
         entry = record["entry"]

@@ -143,6 +143,7 @@ async fn query<T: serde::de::DeserializeOwned>(
             "noPiModel" => "noPiModel",
             "noClientModel" => "noClientModel",
             "invalidKey" => "invalidKey",
+            "probeQuota" => "probeQuota",
             "permission" => "permission",
             "rateLimited" => "rateLimited",
             "protocol" => "protocol",
