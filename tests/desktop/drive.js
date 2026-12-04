@@ -1,5 +1,6 @@
 // 由 CI 测试包在主 WebView 加载完成后调用。所有业务操作都通过页面控件触发。
 async function drive({ agent, key }) {
+  let stage = "加载安装助手";
   function visible(element) {
     return element?.getClientRects().length && !element.disabled;
   }
@@ -7,12 +8,13 @@ async function drive({ agent, key }) {
     return [...document.querySelectorAll("button")].find(el => visible(el) && el.innerText.includes(label));
   }
   async function waitFor(label, locate, timeout = 90000) {
+    stage = label;
     const deadline = Date.now() + timeout;
     while (Date.now() < deadline) {
       const element = locate();
       if (visible(element)) return element;
       const error = document.querySelector('[role="alert"], .task-heading + .task-message');
-      if (document.querySelector('[role="alert"]') || button("重试") && button("返回密钥页")) {
+      if (document.querySelector('[role="alert"]') || button("返回密钥页")) {
         throw Error(label + "：" + (error?.innerText || document.body.innerText));
       }
       await new Promise(resolve => setTimeout(resolve, 200));
@@ -40,7 +42,8 @@ async function drive({ agent, key }) {
     }
     result = { ready: true };
   } catch (error) {
-    result = { ready: false, error: String(error) };
+    const detail = document.querySelector('[role="alert"], .task-message')?.textContent.trim();
+    result = { ready: false, stage, detail, error: String(error) };
   }
   await window.__TAURI_INTERNALS__.invoke("plugin:event|emit", { event: "desktop-ci-result", payload: result });
 }

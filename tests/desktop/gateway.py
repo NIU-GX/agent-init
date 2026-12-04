@@ -7,8 +7,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from uuid import uuid4
 
-import trustme
-
 from agents import AGENTS, PI_MODEL, catalog, configuration, install_command
 
 
@@ -17,6 +15,8 @@ HOST = "token-matrix.com"
 
 class Gateway(ThreadingHTTPServer):
     def __init__(self, directory, agent, port=443):
+        import trustme
+
         ca = trustme.CA()
         self.cert = directory / "ca.pem"
         ca.cert_pem.write_to_path(self.cert)

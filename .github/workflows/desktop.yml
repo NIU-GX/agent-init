@@ -6,6 +6,11 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      live:
+        description: 使用真实 Token Matrix Key 验收三个客户端（消耗线上额度）
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -41,6 +46,8 @@ jobs:
       - name: 选择本次需要的安装包
         id: packages
         shell: python
+        env:
+          LIVE: ${{ inputs.live && '1' || '0' }}
         run: |
           import json, os, sys
           from pathlib import Path
@@ -54,7 +61,7 @@ jobs:
               ("ubuntu-24.04", "x86_64-unknown-linux-gnu", "deb", "deb", True),
               ("ubuntu-24.04-arm", "aarch64-unknown-linux-gnu", "deb", "deb", False),
           ]
-          release = os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" or os.environ["GITHUB_REF"].startswith("refs/tags/v")
+          release = (os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" and os.environ["LIVE"] == "0") or os.environ["GITHUB_REF"].startswith("refs/tags/v")
           rows = []
           cases = []
           systems = {"windows-2022": ("windows", "x64"), "macos-15": ("macos", "arm64"), "ubuntu-24.04": ("linux", "x64")}
@@ -115,7 +122,7 @@ jobs:
           compression-level: 0
 
   installed:
-    name: 桌面全流程 ${{ matrix.name }} / ${{ matrix.runner }}
+    name: ${{ inputs.live && '真实 Key 线上验收' || '本地网关回归' }} ${{ matrix.name }} / ${{ matrix.runner }}
     needs: [verify, package]
     timeout-minutes: 30
     strategy:
@@ -157,7 +164,6 @@ jobs:
           if ($p.ExitCode) { throw "NSIS 退出码 $($p.ExitCode)" }
           $exe = (Get-Item -LiteralPath (Join-Path $dest 'agent-init.exe')).FullName
           "DESKTOP_EXECUTABLE=$exe" >> $env:GITHUB_ENV
-          Add-Content -LiteralPath "$env:SystemRoot\System32\drivers\etc\hosts" -Value "`n127.0.0.1 token-matrix.com" -Encoding ascii
       - name: 安装 macOS 应用和测试依赖
         if: runner.os == 'macOS'
         shell: bash
@@ -176,7 +182,6 @@ jobs:
           hdiutil detach "$mount"
           exe=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Contents/Info.plist")
           echo "DESKTOP_EXECUTABLE=$app/Contents/MacOS/$exe" >> "$GITHUB_ENV"
-          echo '127.0.0.1 token-matrix.com' | sudo tee -a /etc/hosts
       - name: 安装 Linux 应用、虚拟显示器和密钥库
         if: runner.os == 'Linux'
         shell: bash
@@ -185,12 +190,27 @@ jobs:
           sudo apt-get install -y ./installer/*.deb xvfb xauth imagemagick gnome-keyring dbus-x11 python3-trustme python3-certifi
           exe=$(command -v agent-init)
           echo "DESKTOP_EXECUTABLE=$exe" >> "$GITHUB_ENV"
+      - name: 配置 Windows 回环测试网关
+        if: runner.os == 'Windows' && !inputs.live
+        shell: pwsh
+        run: Add-Content -LiteralPath "$env:SystemRoot\System32\drivers\etc\hosts" -Value "`n127.0.0.1 token-matrix.com" -Encoding ascii
+      - name: 配置 Unix 回环测试网关
+        if: runner.os != 'Windows' && !inputs.live
+        shell: bash
+        run: |
           echo '127.0.0.1 token-matrix.com' | sudo tee -a /etc/hosts
-          sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            brew install socat
+            sudo "$(command -v socat)" TCP4-LISTEN:443,bind=127.0.0.1,reuseaddr,fork TCP4:127.0.0.1:8443 </dev/null >"$RUNNER_TEMP/socat.log" 2>&1 &
+          else
+            sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443
+          fi
       - name: 操作已安装的桌面应用并验收客户端
         shell: bash
         env:
           AGENT: ${{ matrix.agent }}
+          DESKTOP_TEST_MODE: ${{ inputs.live && 'live' || 'fixture' }}
+          TOKEN_MATRIX_E2E_KEY: ${{ github.event_name == 'workflow_dispatch' && inputs.live && secrets.TOKEN_MATRIX_E2E_KEY || '' }}
           DESKTOP_RUNNER_TYPE: ${{ runner.environment }}
           PYTHONUTF8: '1'
           PYTHONUNBUFFERED: '1'
@@ -206,7 +226,7 @@ jobs:
             python tests/desktop/installed.py "$AGENT"
           fi
       - uses: actions/upload-artifact@v4
-        if: failure()
+        if: failure() && !inputs.live
         with:
           name: desktop-diagnostics-${{ matrix.target }}-${{ matrix.agent }}
           path: desktop-diagnostics/

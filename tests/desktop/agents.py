@@ -72,6 +72,48 @@ def configuration(agent, info):
     raise ValueError(agent)
 
 
+def live_terminal_request(agent, challenge, cwd, model):
+    # 启动新终端，读取安装器写入的用户 PATH 和配置。调用参数作为数据传递。
+    prompt = f"Reply with only {challenge}"
+    if agent == "claude":
+        args = ["claude", "-p", prompt, "--output-format", "json", "--no-session-persistence", "--strict-mcp-config"]
+    elif agent == "antigravity":
+        args = ["agy", "--model", "gemini-api://" + model, "-p", prompt, "--output-format", "json",
+                "--print-timeout", "75s"]
+    else:
+        raise ValueError(agent)
+    env = os.environ.copy()
+    if os.name == "nt":
+        env["DESKTOP_CLIENT_ARGS"] = json.dumps(args[1:])
+        script = """
+            $ErrorActionPreference = 'Stop'
+            [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+            $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+            foreach ($name in 'GEMINI_API_KEY','GOOGLE_GEMINI_BASE_URL') {
+                $value = [Environment]::GetEnvironmentVariable($name, 'User')
+                [Environment]::SetEnvironmentVariable($name, $value, 'Process')
+            }
+            $clientArgs = @(ConvertFrom-Json $env:DESKTOP_CLIENT_ARGS)
+        """
+        command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                   script + f"& {args[0]} @clientArgs\nexit $LASTEXITCODE"]
+    else:
+        shell = env.get("SHELL") or ("/bin/zsh" if sys.platform == "darwin" else "/bin/bash")
+        command = [shell, "-lic", 'exec "$@"', shell, *args]
+    result = subprocess.run(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            timeout=120)
+    if result.returncode:
+        raise RuntimeError(f"新终端中的 {args[0]} 退出码为 {result.returncode}")
+    return read_reply(agent, result.stdout)
+
+
+def read_reply(agent, output):
+    reply = json.loads(output)
+    if reply.get("error") or reply.get("is_error"):
+        raise RuntimeError(f"{agent} 返回错误")
+    return reply["result" if agent == "claude" else "response"].strip()
+
+
 def terminal_request(agent, challenge, cwd, env, log):
     prompt = f'"Reply with only {challenge}"'
     commands = {
@@ -95,9 +137,7 @@ def terminal_request(agent, challenge, cwd, env, log):
                             stdout=subprocess.PIPE, stderr=log, timeout=120)
     log.write(result.stdout)
     result.check_returncode()
-    reply = json.loads(result.stdout)
-    assert not reply.get("error") and not reply.get("is_error")
-    return reply["result" if agent == "claude" else "response"].strip()
+    return read_reply(agent, result.stdout)
 
 
 if __name__ == "__main__":
