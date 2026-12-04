@@ -363,7 +363,7 @@ async function checkPublicGemini() {
   const manifest = await Bun.file(new URL("../../skills/setup-gemini/manifest.json", import.meta.url)).json();
   const os = { win32: "windows", darwin: "macos", linux: "linux" }[process.platform];
   const ctx = context("gemini", "gemini");
-  ctx.target = manifest.targets.find((t) => t.os === os && t.arch === process.arch);
+  ctx.target = manifest.targets.find((t) => t.product === "gemini-cli" && t.os === os && t.arch === process.arch);
   const cache = join(root, "artifacts"),
     folder = join(root, "public-gemini");
   await mkdir(folder);

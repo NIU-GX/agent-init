@@ -24,9 +24,8 @@ pub(in crate::setup) fn target(
 ) -> Result<ResolvedSkill> {
     let folder = root.join(match platform {
         "codex" => "setup-codex",
-        "antigravity" => "setup-antigravity",
         "claude" => "setup-claude",
-        "gemini" => "setup-gemini",
+        "gemini" | "antigravity" => "setup-gemini",
         _ => return Err("unknownTool"),
     });
     let bundle = Bundle {

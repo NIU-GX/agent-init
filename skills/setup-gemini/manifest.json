@@ -299,6 +299,184 @@
           "managed"
         ]
       }
+    },
+    {
+      "os": "windows",
+      "arch": "x64",
+      "kind": "cli",
+      "product": "antigravity-cli",
+      "version": "1.5.23",
+      "adapter": "antigravity-cli-gemini",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "gemini"
+      },
+      "artifact": {
+        "urls": [
+          "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.23-4790387785728000/windows-x64/cli_windows_x64.exe"
+        ],
+        "redirectOrigins": [],
+        "sha256": "02707ffb00b92c98e1dcfc86b3e0617fa8bc524b6860a4a79d5e93470ea78e9b",
+        "install": {
+          "operation": "copyExecutable"
+        }
+      },
+      "lifecycle": {
+        "minimum": "1.5.23",
+        "maximum": "1.5.23",
+        "channels": [
+          "managed"
+        ]
+      }
+    },
+    {
+      "os": "windows",
+      "arch": "arm64",
+      "kind": "cli",
+      "product": "antigravity-cli",
+      "version": "1.5.23",
+      "adapter": "antigravity-cli-gemini",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "gemini"
+      },
+      "artifact": {
+        "urls": [
+          "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.23-4790387785728000/windows-arm/cli_windows_arm64.exe"
+        ],
+        "redirectOrigins": [],
+        "sha256": "9e1ab0875c5eb5f5746b974ac546d58c8db267c7da83f8b9d63eeefaa5b7cc23",
+        "install": {
+          "operation": "copyExecutable"
+        }
+      },
+      "lifecycle": {
+        "minimum": "1.5.23",
+        "maximum": "1.5.23",
+        "channels": [
+          "managed"
+        ]
+      }
+    },
+    {
+      "os": "macos",
+      "arch": "x64",
+      "kind": "cli",
+      "product": "antigravity-cli",
+      "version": "1.5.23",
+      "adapter": "antigravity-cli-gemini",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "gemini"
+      },
+      "artifact": {
+        "urls": [
+          "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.23-4790387785728000/darwin-x64/cli_mac_x64.tar.gz"
+        ],
+        "redirectOrigins": [],
+        "sha256": "c71caa59a73d76a3fe06062dfed8ed3772366f76716d70f3933aadc109a7650f",
+        "install": {
+          "operation": "extractExecutable",
+          "member": "antigravity"
+        }
+      },
+      "lifecycle": {
+        "minimum": "1.5.23",
+        "maximum": "1.5.23",
+        "channels": [
+          "managed"
+        ]
+      }
+    },
+    {
+      "os": "macos",
+      "arch": "arm64",
+      "kind": "cli",
+      "product": "antigravity-cli",
+      "version": "1.5.23",
+      "adapter": "antigravity-cli-gemini",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "gemini"
+      },
+      "artifact": {
+        "urls": [
+          "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.23-4790387785728000/darwin-arm/cli_mac_arm64.tar.gz"
+        ],
+        "redirectOrigins": [],
+        "sha256": "98bd322ad95bb05f874082d401d6948ccc1cf653333b4c3e9e0235f4f51da407",
+        "install": {
+          "operation": "extractExecutable",
+          "member": "antigravity"
+        }
+      },
+      "lifecycle": {
+        "minimum": "1.5.23",
+        "maximum": "1.5.23",
+        "channels": [
+          "managed"
+        ]
+      }
+    },
+    {
+      "os": "linux",
+      "arch": "x64",
+      "kind": "cli",
+      "product": "antigravity-cli",
+      "version": "1.5.23",
+      "adapter": "antigravity-cli-gemini",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "gemini"
+      },
+      "artifact": {
+        "urls": [
+          "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.23-4790387785728000/linux-x64/cli_linux_x64.tar.gz"
+        ],
+        "redirectOrigins": [],
+        "sha256": "c393f8dbcfc97c1b240b7475500ae18779e84036169b388fabd13f19e29f955c",
+        "install": {
+          "operation": "extractExecutable",
+          "member": "antigravity"
+        }
+      },
+      "lifecycle": {
+        "minimum": "1.5.23",
+        "maximum": "1.5.23",
+        "channels": [
+          "managed"
+        ]
+      }
+    },
+    {
+      "os": "linux",
+      "arch": "arm64",
+      "kind": "cli",
+      "product": "antigravity-cli",
+      "version": "1.5.23",
+      "adapter": "antigravity-cli-gemini",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "gemini"
+      },
+      "artifact": {
+        "urls": [
+          "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.23-4790387785728000/linux-arm/cli_linux_arm64.tar.gz"
+        ],
+        "redirectOrigins": [],
+        "sha256": "ddfafac9ff4370d5d47b62ce941c54489c2baa3d9dfce941807abe98102e9bd9",
+        "install": {
+          "operation": "extractExecutable",
+          "member": "antigravity"
+        }
+      },
+      "lifecycle": {
+        "minimum": "1.5.23",
+        "maximum": "1.5.23",
+        "channels": [
+          "managed"
+        ]
+      }
     }
   ]
 }

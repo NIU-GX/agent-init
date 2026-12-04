@@ -96,7 +96,7 @@ package.json 中通过 overrides 将 OpenSpec 的间接依赖 cross-spawn 固定
 
 打开桌面客户端，选择平台并粘贴 Token Matrix API Key。后端从已验证的 Skill 获取当前系统的适配目标，仅向 Token Matrix 请求模型列表，检查密钥是否有权访问该平台。通过后，密钥保存在本机系统凭据库，可按平台移除。升级时尝试清理旧版本创建的本机账号凭据。
 
-运行 `npm run tauri dev` 默认直接读取仓库的 `skills/setup-*/manifest.json` 和 `SKILL.md`。无需设置发布变量或另启预览服务器。修改文件后刷新桌面页面即可重新加载。三个清单已配置 Codex CLI、Claude Code 和 Gemini CLI 的官方制品地址及 SHA-256，覆盖 Windows、macOS、Linux 的 x64 和 arm64。
+当远程 Skill 返回 404、网络暂不可用或响应无法解析时，桌面端从 `setup-codex`、`setup-claude`、`setup-gemini` 三份本地 Skill 中读取安装说明和清单。Gemini 平台的 Antigravity CLI 和 Gemini CLI 共用 `setup-gemini`，按模型声明的工具选择目标。开发时使用仓库的 `skills/`，发布时使用安装包内的同一份资源。鉴权失败、明确撤回或有效清单没有本机目标时，页面显示原因。安装日志记录选用的来源。
 
 本机开发或打包需要启用服务器来源时，设置 `SKILL_INDEX_URL`（HTTPS 索引）和 `SKILL_PUBLIC_KEY_FILE`（发布公钥 PEM 路径），再启动或构建桌面端。服务器目录和包分别校验签名及内容摘要。详见 [Skill 发布说明](skills/README.md)。
 

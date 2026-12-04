@@ -74,8 +74,10 @@ jobs:
                       if agent == "codex" and system == "linux":
                           continue
                       kind = "desktop" if agent == "codex" else "cli"
-                      manifest = json.loads(Path(f"skills/setup-{agent}/manifest.json").read_text(encoding="utf-8"))
-                      if not any((t["os"], t["arch"], t["kind"]) == (system, arch, kind) for t in manifest["targets"]):
+                      skill, product = {"codex": ("codex", "codex-desktop"), "claude": ("claude", "claude-code"),
+                                        "antigravity": ("gemini", "antigravity-cli")}[agent]
+                      manifest = json.loads(Path(f"skills/setup-{skill}/manifest.json").read_text(encoding="utf-8"))
+                      if not any((t["os"], t["arch"], t["kind"], t["product"]) == (system, arch, kind, product) for t in manifest["targets"]):
                           raise SystemExit(f"缺少验收目标：{agent} {system} {arch} {kind}")
                       host = "windows-2025" if agent == "codex" and system == "windows" else runner
                       name = {"codex": "Codex Desktop", "claude": "Claude Code CLI"}.get(agent, tool)

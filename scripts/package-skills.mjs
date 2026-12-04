@@ -63,12 +63,13 @@ export function validateManifest(manifest, directory) {
   for (const target of manifest.targets) {
     fields(target, ['os', 'arch', 'kind', 'product', 'version', 'adapter', 'connection'], ['artifact', 'runtimes', 'lifecycle']);
     requireValue(['windows', 'macos', 'linux'].includes(target.os) && ['x64', 'arm64'].includes(target.arch), '不支持的系统或架构');
-    const pair = target.os + '/' + target.arch;
-    requireValue(!seen.has(pair), '同一系统与架构重复绑定 ' + pair);
-    seen.add(pair);
+    const binding = [target.os, target.arch, target.product, target.kind].join('/');
+    requireValue(!seen.has(binding), '重复的产品安装目标 ' + binding);
+    seen.add(binding);
     requireValue(['cli', 'desktop'].includes(target.kind) && matches(target.product, id), '目标产品或形态无效');
     requireValue(matches(target.version, /^[0-9][a-zA-Z0-9._+-]*$/), '必须指定产品版本');
-    requireValue(matches(target.adapter, id) && target.adapter.startsWith(manifest.platform + '-' + target.kind + '-'), '适配器必须属于目标平台和形态');
+    const client = manifest.platform === 'gemini' && target.product === 'antigravity-cli' ? 'antigravity' : manifest.platform;
+    requireValue(matches(target.adapter, id) && target.adapter.startsWith(client + '-' + target.kind + '-'), '适配器必须属于目标客户端和形态');
     if (target.lifecycle !== undefined) {
       const { minimum, maximum, channels, desktop } = target.lifecycle;
       fields(target.lifecycle, ['minimum', 'maximum', 'channels'], ['desktop']);
@@ -154,7 +155,8 @@ export function createSkillIndex(bundles, { revision, minHostVersion, privateKey
   const entries = bundles.map(({ manifest, sha256 }) => ({
     name: manifest.name, platform: manifest.platform, displayName: manifest.displayName,
     version: manifest.version, sha256, path: 'packages/' + sha256 + '.json',
-    targets: manifest.targets.map(({ os, arch }) => ({ os, arch })),
+    targets: manifest.targets.filter((t, i, all) => all.findIndex(other => other.os === t.os && other.arch === t.arch) === i)
+      .map(({ os, arch }) => ({ os, arch })),
   }));
   const payload = Buffer.from(JSON.stringify({ schemaVersion: 1, revision, minHostVersion, skills: entries }));
   return { payload: payload.toString('base64'), signature: sign(null, payload, key).toString('base64') };

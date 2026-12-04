@@ -1,12 +1,14 @@
 # 安装助手的服务端 Skill
 
-每个目录内的 `SKILL.md` 是 Pi 的入口，`manifest.json` 指定默认下载地址。三个 Skill 均提供 Windows、macOS、Linux 的 x64 和 arm64 条目。
+远程接口无法提供 Skill 时，桌面端优先使用该家族的本地备用客户端，再尝试模型兼容的其他本地客户端。本地按 Codex、Claude、Gemini 三个平台维护 Skill，每个目录包含一份 `SKILL.md` 和一份 `manifest.json`。开发环境使用仓库文件，发布环境使用安装包中的 `skills/`。
 
 | Skill | 默认下载来源 |
 | --- | --- |
-| [Codex](setup-codex/manifest.json) | OpenAI 官方 GitHub Release 中的 Codex CLI 0.173.0 原生归档 |
+| [Codex Desktop](setup-codex/manifest.json) | Windows 使用 Microsoft Store，macOS 使用 Homebrew cask，均支持 x64 和 arm64 |
 | [Claude](setup-claude/manifest.json) | Anthropic 官方发布存储桶中的 Claude Code 2.1.334 可执行文件 |
-| [Gemini](setup-gemini/manifest.json) | Google 在 npm 发布的 `@google/gemini-cli` 0.72.0，各系统共用同一个包，配套 Node.js 24.23.0 从 nodejs.org 按系统和架构获取 |
+| [Gemini](setup-gemini/manifest.json) | Antigravity CLI 使用 Google 发布的 `agy` 原生制品。Gemini CLI 使用 npm 包 `@google/gemini-cli` 0.72.0 和 Node.js 24.23.0 |
+
+`setup-codex` 提供 Windows 和 macOS 的 Codex Desktop 安装方案。`setup-gemini` 根据模型目录中的 `tools` 选择兼容产品。两种工具均可用时，Gemini 平台优先选择 Antigravity CLI。安装日志会记录选中的客户端和 Skill 来源。
 
 ## 填写发布目标
 
@@ -33,7 +35,7 @@
 ```
 
 - `os` 支持 `windows`、`macos`、`linux`，`arch` 支持 `x64`、`arm64`。同一平台的不同系统可交付不同产品。
-- `kind` 取 `cli` 或 `desktop`。一个适配器 ID 绑定该形态的安装、密钥绑定、探针和启动能力。其前缀为「平台标识-形态-」。宿主还须核对是否实际注册了此适配器并支持目标产品、版本和协议。
+- `kind` 取 `cli` 或 `desktop`。一个适配器 ID 绑定该客户端及形态的安装、密钥绑定、探针和启动能力。例如 Gemini Skill 的两个客户端分别使用 `antigravity-cli-gemini` 和 `gemini-cli-generative-ai`。
 - `urls` 按主、备顺序排列，共用同一 SHA-256；额外的可信 HTTPS 重定向源写入 `redirectOrigins`。如需运行时，增加 `runtimes` 数组，每项为 `id`、三段式 `version` 和相同格式的 `artifact`。
 - `artifact.install` 和 `runtimes[].artifact.install` 指定制品的实际安装动作。`copyExecutable` 安装独立程序，`extractExecutable` 从归档提取 `member`，`extractPackage` 展开 npm 客户端包。镜像可以重命名下载文件，归档内部成员名由 Skill 固定。
 - Pi 将本次 Key 返回的完整候选列表交给 LLM，结合目标产品和协议选择一个模型。发布者无需填写候选型号或系列。

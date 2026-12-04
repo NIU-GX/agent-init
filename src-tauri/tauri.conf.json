@@ -26,7 +26,12 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "resources": { "resources/pi/": "pi/", "../skills/": "skills/" },
+    "resources": {
+      "resources/pi/": "pi/",
+      "../skills/setup-codex/": "skills/setup-codex/",
+      "../skills/setup-claude/": "skills/setup-claude/",
+      "../skills/setup-gemini/": "skills/setup-gemini/"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
