@@ -301,10 +301,26 @@ function cancelReplace() {
 <template>
   <div class="setup-window">
     <header class="setup-header">
-      <div class="brand"><BrandLogo aria-hidden="true" /><strong>Token Matrix</strong><span class="header-caption">安装助手</span></div>
-      <div class="header-actions">
-        <button v-if="connected && !editingKey" class="link" :disabled="busy || catalogLoading" @click="replaceKey">更换 API Key</button>
-        <button v-if="desktop" class="link" @click="feedback?.open()">问题反馈</button>
+      <div class="brand">
+        <span class="brand-mark"><BrandLogo aria-hidden="true" /></span>
+        <div class="brand-copy"><strong>Token Matrix</strong><span class="header-caption">安装助手</span></div>
+      </div>
+      <div class="header-actions" role="group" aria-label="窗口操作">
+        <button v-if="connected && !editingKey" type="button" class="header-action" title="更换 API Key"
+          :disabled="busy || catalogLoading" @click="replaceKey">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M14.5 3.5a6 6 0 0 0-5.6 8.2L3 17.6V21h3.5v-2.5H9V16h2l1.9-1.9a6 6 0 1 0 1.6-10.6Z" />
+            <circle cx="16.5" cy="7.5" r="1" />
+          </svg>
+          <span>更换 API Key</span>
+        </button>
+        <button v-if="desktop" type="button" class="header-action" title="问题反馈" @click="feedback?.open()">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M7 4.5h10A3.5 3.5 0 0 1 20.5 8v6a3.5 3.5 0 0 1-3.5 3.5h-6L5.5 21v-4A3.5 3.5 0 0 1 3.5 14V8A3.5 3.5 0 0 1 7 4.5Z" />
+            <path d="M8 9h8m-8 4h5" />
+          </svg>
+          <span>问题反馈</span>
+        </button>
         <ThemeSwitch />
       </div>
     </header>
