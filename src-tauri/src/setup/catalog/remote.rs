@@ -1,4 +1,5 @@
-use super::Bundle;
+use super::{Bundle, CLIENTS, Client, ResolvedSkill, host_target, matches_client};
+use crate::setup::models::ModelFamily;
 use crate::setup::{Diagnostics, Result, http};
 use serde_json::Value;
 use std::ops::Range;
@@ -37,6 +38,44 @@ pub(in crate::setup) async fn read_skill(
     }
 }
 
+pub(in crate::setup) fn select(
+    bundle: Bundle,
+    group: &ModelFamily,
+) -> Result<(&'static Client, ResolvedSkill)> {
+    let (client, product, kind) = bundle
+        .targets()?
+        .iter()
+        .filter(|t| host_target(t))
+        .find_map(|t| {
+            CLIENTS
+                .iter()
+                .filter(|c| c.compatible(group))
+                .find_map(|c| {
+                    if c.id == "codex" && matches_client(t, "codex", "cli") {
+                        Some((c, "codex", "cli"))
+                    } else if matches_client(t, c.product, c.kind) {
+                        Some((c, c.product, c.kind))
+                    } else {
+                        None
+                    }
+                })
+        })
+        .ok_or("unavailable")?;
+    let (product, kind) = if client.id == "codex"
+        && kind == "cli"
+        && bundle
+            .targets()?
+            .iter()
+            .any(|t| host_target(t) && matches_client(t, client.product, client.kind))
+    {
+        (client.product, client.kind)
+    } else {
+        (product, kind)
+    };
+    let skill = bundle.resolve(client.id, product, kind)?;
+    Ok((client, skill))
+}
+
 fn decode_response(endpoint: &str, bytes: &[u8]) -> Result<Bundle> {
     if let Ok(value) = serde_json::from_slice::<Value>(bytes) {
         if value.get("data").is_some() || value.get("object").is_some() {
@@ -71,6 +110,9 @@ pub(super) fn decode_bundle(bytes: &[u8]) -> Result<Bundle> {
         } else {
             Ok(bundle)
         };
+    }
+    if text.lines().any(|line| line.trim_end() == "## 发布清单") {
+        return super::published::bundle(text);
     }
     let mut manifest = None;
     let mut lines = text
@@ -143,11 +185,80 @@ mod tests {
         net::TcpListener,
     };
 
+    fn claude(version: &str) -> Bundle {
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => "x64",
+            "aarch64" => "arm64",
+            _ => panic!("unsupported test architecture"),
+        };
+        Bundle {
+            instructions: "# 安装说明".into(),
+            manifest: json!({"targets":[{"os":std::env::consts::OS,"arch":arch,"product":"claude-code","kind":"cli","version":version,
+                "connection":{"protocol":"messages","baseUrl":"https://token-matrix.com"}}]}),
+        }
+    }
+
+    #[test]
+    fn resolves_legacy_claude_release_with_current_reuse_and_config_steps() {
+        let mut release = claude("2.1.310");
+        release.instructions = "# 远程自定义安装步骤\nset apiKeyHelper using helperCommand".into();
+        release.manifest["targets"][0]["lifecycle"] = json!({
+            "minimum":"2.1.310","maximum":"2.1.310","channels":["native","npm","managed"]
+        });
+        let skill = release.resolve("claude", "claude-code", "cli").unwrap();
+        let (minimum, maximum) = skill.target.bounds().unwrap();
+        assert_eq!(minimum.to_string(), "2.1.310");
+        assert!(maximum.is_none());
+        assert!(
+            skill.bundle.manifest["targets"][0]["lifecycle"]
+                .get("maximum")
+                .is_none()
+        );
+        assert!(skill.bundle.instructions.contains("远程自定义安装步骤"));
+        assert!(skill.bundle.instructions.contains("connection_files"));
+        assert!(!skill.bundle.instructions.contains("helperCommand"));
+    }
+
+    #[test]
+    fn family_skill_chooses_the_client_in_manifest_order() {
+        let mut remote = claude("2.2.2");
+        let record = remote.manifest["targets"][0].clone();
+        let mut gemini = record.clone();
+        gemini["product"] = json!("gemini-cli");
+        gemini["connection"]["protocol"] = json!("gemini");
+        let mut other_host = gemini.clone();
+        other_host["arch"] = json!("other");
+        remote.manifest["targets"] = json!([other_host, record, gemini]);
+        for tools in [
+            ["其他工具", "Gemini CLI", "Claude Code"],
+            ["Claude Code", "其他工具", "Gemini CLI"],
+        ] {
+            let group = ModelFamily {
+                family: "gpt".into(),
+                family_name: "GPT".into(),
+                tools: tools.map(str::to_owned).to_vec(),
+            };
+            let (client, skill) = select(remote.clone(), &group).unwrap();
+            assert_eq!(client.id, "claude");
+            assert_eq!(skill.target.product, "claude-code");
+        }
+    }
+
+    #[test]
+    fn decodes_single_file_skill_from_gateway_with_windows_line_endings() {
+        let route = endpoint("claude").unwrap();
+        let markdown = include_str!("../../../../skills/setup-claude/SKILL.md")
+            .replace("\r\n", "\n")
+            .replace('\n', "\r\n");
+        let response = json!({"object":"sub2api.setup_skill","platform":"claude","data":markdown});
+        let skill = decode_response(route, &serde_json::to_vec(&response).unwrap()).unwrap();
+        assert_eq!(skill.manifest["name"], "setup-claude");
+        assert!(!skill.instructions.contains("## 发布清单"));
+        assert!(skill.instructions.contains("connection_files"));
+    }
+
     #[test]
     fn published_responses_resolve_all_three_remote_clients() {
-        use crate::setup::{catalog::local, models::ModelFamily};
-        let dir = tempfile::tempdir().unwrap();
-        let log = Diagnostics::new(dir.path());
         for (family, tool, product, version, algorithm, markdown) in [
             (
                 "gpt",
@@ -210,23 +321,10 @@ mod tests {
                 family_name: family.into(),
                 tools: vec![tool.into()],
             };
-            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../skills");
-            let (_, selected, source) = local::select(&remote, &root, &group, &log).unwrap();
-            if tool == "Codex" && cfg!(any(windows, target_os = "macos")) {
-                assert_eq!(
-                    (
-                        source,
-                        selected.target.product.as_str(),
-                        selected.target.kind.as_str()
-                    ),
-                    ("local", "codex-desktop", "desktop")
-                );
-            } else {
-                assert_eq!(source, "remote");
-                assert_eq!(selected.target.product, product);
-                assert_eq!(selected.target.kind, "cli");
-                assert_eq!(selected.target.version, version);
-            }
+            let (_, selected) = select(remote.unwrap(), &group).unwrap();
+            assert_eq!(selected.target.product, product);
+            assert_eq!(selected.target.kind, "cli");
+            assert_eq!(selected.target.version, version);
             response["platform"] = json!("other");
             assert!(decode_response(route, &serde_json::to_vec(&response).unwrap()).is_err());
         }
@@ -256,13 +354,7 @@ mod tests {
                 family_name: family.into(),
                 tools: vec![tool.into()],
             };
-            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../skills");
-            let (_, skill, source) =
-                super::super::local::select(&remote, &root, &group, &log).unwrap();
-            assert!(
-                source == "remote"
-                    || (tool == "Codex" && skill.target.kind == "desktop" && source == "local")
-            );
+            let (_, skill) = select(remote.unwrap(), &group).unwrap();
             println!(
                 "{family} {} {} {}",
                 skill.target.product, skill.target.kind, skill.target.version

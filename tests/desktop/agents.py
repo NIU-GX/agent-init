@@ -18,6 +18,19 @@ AGENTS = {
 }
 
 
+def skill_markdown(platform):
+    folder = Path(__file__).resolve().parents[2] / "skills" / ("setup-" + platform)
+    return (folder / "SKILL.md").read_text(encoding="utf-8")
+
+
+def skill_manifest(platform):
+    _, release = skill_markdown(platform).split("\n## 发布清单\n")
+    lines = release.strip().splitlines()
+    if lines[0] != "```json" or lines[-1] != "```":
+        raise ValueError(f"无效的 Skill 发布清单：{platform}")
+    return json.loads("\n".join(lines[1:-1]))
+
+
 def catalog(agent):
     tool, family, model = AGENTS[agent]
     pi = {"id": PI_MODEL, "family": "gpt", "tools": [], "api_protocols": ["chat-completions"]}
@@ -58,24 +71,12 @@ def install_command(agent, artifact=None, install=None, bin_dir=None):
     return shlex.join(args)
 
 
-def configuration(agent, info):
-    model = AGENTS[agent][2]
-    if agent == "claude":
-        return json.dumps({"model": model, "env": {"ANTHROPIC_BASE_URL": "https://token-matrix.com"},
-                           "apiKeyHelper": info["helperCommand"]})
-    if agent == "codex":
-        return (f'model = "{model}"\nmodel_provider = "token_matrix"\n'
-                '[model_providers.token_matrix]\nname = "Token Matrix"\n'
-                'base_url = "https://token-matrix.com/v1"\nwire_api = "responses"\n'
-                f'[model_providers.token_matrix.auth]\ncommand = {json.dumps(info["helper"])}\n'
-                'args = ["--client-credential", "codex"]\n')
-    raise ValueError(agent)
-
-
 def live_terminal_request(agent, challenge, cwd, model):
     # 启动新终端，读取安装器写入的用户 PATH 和配置。调用参数作为数据传递。
     prompt = f"Reply with only {challenge}"
-    if agent == "claude":
+    if agent == "codex":
+        args = ["codex", "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "--json", prompt]
+    elif agent == "claude":
         args = ["claude", "-p", prompt, "--output-format", "json", "--no-session-persistence", "--strict-mcp-config"]
     elif agent == "antigravity":
         args = ["agy", "--model", "gemini-api://" + model, "-p", prompt, "--output-format", "json",
@@ -108,6 +109,10 @@ def live_terminal_request(agent, challenge, cwd, model):
 
 
 def read_reply(agent, output):
+    if agent == "codex":
+        events = [json.loads(line) for line in output.splitlines() if line.strip()]
+        return next(event["item"]["text"].strip() for event in reversed(events)
+                    if event.get("type") == "item.completed" and event["item"]["type"] == "agent_message")
     reply = json.loads(output)
     if reply.get("error") or reply.get("is_error"):
         raise RuntimeError(f"{agent} 返回错误")

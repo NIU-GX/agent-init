@@ -13,6 +13,29 @@ async function onPath(file, name) {
   }
   return false;
 }
+
+export async function locateAgy(path, managedDirectory) {
+  const programs = new Set();
+  for (const dir of new Set(path.split(delimiter).filter(isAbsolute))) {
+    for (const name of windows ? ["agy.exe", "agy.cmd", "agy.bat", "agy.ps1", "agy.com"] : ["agy"]) {
+      const entry = await realpath(join(dir, name)).catch(error => {
+        if (!["ENOENT", "ENOTDIR"].includes(error.code)) throw Error("discoveryFailed");
+        return null;
+      });
+      if (!entry) continue;
+      if (windows && name !== "agy.exe") return null;
+      programs.add(entry);
+    }
+  }
+  if (!programs.size && managedDirectory) {
+    // 桌面进程可能在安装 agy 并更新用户 PATH 之前就已经启动。
+    return realpath(join(managedDirectory, windows ? "agy.exe" : "agy")).catch(error => {
+      if (["ENOENT", "ENOTDIR"].includes(error.code)) return null;
+      throw Error("discoveryFailed");
+    });
+  }
+  return programs.size === 1 ? [...programs][0] : null;
+}
 async function checkedFile(file, artifact, cache, signal) {
   if (!artifact) throw Error("unknownSource");
   if (artifact.install.operation === "copyExecutable") {
@@ -244,7 +267,80 @@ export async function codexDesktopProbe(program, os = process.platform) {
   throw Error("desktopAdapterMissing");
 }
 
-export async function identify(ctx, program, script, signal) {
+// 独立原生程序按实际版本的官方制品验证；启动时可复用上次验收的同一文件摘要。
+async function claudeNative(ctx, program, version, pinned, signal) {
+  const hash = await digest(program);
+  if (pinned?.version && pinned.hashes[0] === hash) return { version: pinned.version, hashes: [hash] };
+  const { algorithm, expected } = artifactChecksum(ctx.target.artifact);
+  if ((algorithm === "sha256" ? hash : await digest(program, algorithm)) === expected)
+    return { hashes: [hash] };
+  if (!version) throw Error("clientVersionRequired");
+  if (!/^\d+\.\d+\.\d+$/.test(version)) throw Error("versionMismatch");
+  const minimum = ctx.target.lifecycle?.minimum ?? ctx.target.version;
+  if (version.localeCompare(minimum, "en", { numeric: true }) < 0) throw Error("versionMismatch");
+  const url = "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/" + version + "/manifest.json";
+  const timeout = AbortSignal.timeout(15000);
+  let release;
+  try {
+    const res = await fetch(url, { redirect: "error", signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+    if (res.status === 404) throw Error("unknownSource");
+    if (!res.ok) throw Error("network");
+    release = await res.json();
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw Error(error.message === "unknownSource" ? "unknownSource" : "network");
+  }
+  const platform = process.platform + "-" + process.arch;
+  const builds = [release.platforms?.[platform]];
+  if (process.platform === "linux") builds.push(release.platforms?.[platform + "-musl"]);
+  if (release.version !== version || !builds.some(build => build?.checksum === hash)) throw Error("unknownSource");
+  return { version, hashes: [hash] };
+}
+
+// agy 会在原路径自行更新。版本目录和旧文件的摘要不能证明新文件的身份。
+async function agyNative(ctx, program, cache, signal, pinned) {
+  const hash = await digest(program);
+  if (pinned) {
+    if (pinned.hashes[0] !== hash) throw Error("instanceChanged");
+    if (pinned.version) return { version: pinned.version, hashes: [hash] };
+    await checkedFile(program, ctx.target.artifact, cache, signal);
+    return { hashes: [hash] };
+  }
+  try {
+    await checkedFile(program, ctx.target.artifact, cache, signal);
+    return { hashes: [hash] }; // 保持旧安装记录的格式，verifyClient 将检测实际版本。
+  } catch (error) {
+    if (!["installedModified", "unknownSource"].includes(error.message)) throw error;
+  }
+
+  const os = windows ? "windows" : process.platform;
+  const arch = { x64: "amd64", arm64: "arm64" }[process.arch];
+  if (!arch || !["windows", "darwin", "linux"].includes(os)) throw Error("invalidManifest");
+  const endpoint = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/" + os + "_" + arch + ".json";
+  const timeout = AbortSignal.timeout(15000);
+  let release;
+  try {
+    const response = await fetch(endpoint, { redirect: "error", signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+    if (!response.ok) throw Error("network");
+    release = await response.json();
+  } catch {
+    signal?.throwIfAborted();
+    throw Error("network");
+  }
+  if (!/^\d+\.\d+\.\d+$/.test(release?.version) || !/^[a-f0-9]{128}$/.test(release.sha512) ||
+      !release.url?.startsWith("https://storage.googleapis.com/antigravity-public/antigravity-cli/" + release.version + "-"))
+    throw Error("invalidManifest");
+  const stable = {
+    urls: [release.url], redirectOrigins: [], sha512: release.sha512,
+    install: windows ? { operation: "copyExecutable" } : { operation: "extractExecutable", member: "antigravity" },
+  };
+  await checkedFile(program, stable, cache, signal);
+  const minimum = ctx.target.lifecycle?.minimum ?? ctx.target.version;
+  if (release.version.localeCompare(minimum, "en", { numeric: true }) < 0) throw Error("versionMismatch");
+  return { version: release.version, hashes: [hash] };
+}
+
+export async function identify(ctx, program, script, signal, version, pinned) {
   if (![program, ...(script ? [script] : [])].every(isAbsolute)) throw Error("clientEntry");
   program = await realpath(program);
   if (script) script = await realpath(script);
@@ -281,6 +377,14 @@ export async function identify(ctx, program, script, signal) {
       });
     }
   } else if (!(await nativeNpmClient(ctx, program, signal))) {
+    if (ctx.platform === "antigravity" && ctx.target.product === "antigravity-cli") {
+      const identity = await agyNative(ctx, program, cache, signal, pinned);
+      return { program, script: null, desktop: false, ...identity };
+    }
+    if (ctx.target.product === "claude-code" && ctx.target.artifact?.install?.operation === "copyExecutable") {
+      const identity = await claudeNative(ctx, program, version, pinned, signal);
+      return { program, script: null, desktop: false, ...identity };
+    }
     await checkedFile(program, ctx.target.artifact, cache, signal);
   }
   const files = [program, ...(script ? [script] : [])];

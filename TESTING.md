@@ -6,7 +6,7 @@
 
 在仓库 Actions Secrets 中添加 `TOKEN_MATRIX_E2E_KEY`，使用可读取模型目录、可调用安装所需模型及三个客户端目标模型的 Token Matrix Key。在 GitHub Actions 的「桌面端 CI/CD」选择待验收的仓库分支，手动运行并勾选「使用真实 Token Matrix Key 验收三个客户端」。也可以运行 `gh workflow run desktop.yml --ref <分支> -f live=true`。
 
-八个「真实 Key 线上验收」任务分别安装桌面包，在真实 WebView 中输入 Key，使用线上模型目录和 Pi 模型完成安装与配置。客户端必须使用这把 Key 对应的配置取得线上模型对随机口令的回复。Codex 验证桌面包内运行时并打开主窗口；Claude Code 和 Antigravity 还会从新终端再次验证。每项会消耗线上额度。测试使用公网 DNS 和正常 HTTPS 信任链，仅在验收步骤读取 Secret，线上模式不上传页面、截图或配置文件。
+八个「真实 Key 线上验收」任务分别安装桌面包，在真实 WebView 中输入 Key，使用线上模型目录和 Pi 模型完成安装与配置。客户端必须使用这把 Key 对应的配置取得线上模型对随机口令的回复。Codex 按远程清单的形态验收，桌面目标验证包内运行时并打开主窗口，CLI 目标从新终端运行 codex exec。Claude Code 和 Antigravity 也从新终端再次验证。每项会消耗线上额度。测试使用公网 DNS 和正常 HTTPS 信任链，仅在验收步骤读取 Secret，线上模式不上传页面、截图或配置文件。
 
 ### PR 本地网关回归
 
@@ -18,9 +18,9 @@
 | Claude Code CLI | Windows x64、macOS ARM64、Ubuntu x64 | 界面显示「准备就绪」，从新 shell 调用 `claude -p`，通过 Anthropic Messages 鉴权并返回本次随机口令。 |
 | Antigravity CLI | Windows x64、macOS ARM64、Ubuntu x64 | 界面显示「准备就绪」，新 shell 读取安装器写入的用户环境，调用 `agy --model gemini-api://… -p` 并取得 Gemini 原生接口返回的本次随机口令。 |
 
-Codex Desktop 的随包清单目前只提供 Windows 和 macOS 目标。Windows 任务使用带 WinGet 的 Windows Server 2025 runner。商店安装失败或渠道版本与清单不符会导致该项失败，可在 `codex-install.log` 查看渠道输出。
+Codex Desktop 的开发清单目前只提供 Windows 和 macOS 目标。Windows 任务使用带 WinGet 的 Windows Server 2025 runner。商店安装失败或渠道版本与清单不符会导致该项失败，可在 `codex-install.log` 查看渠道输出。
 
-本地 HTTPS 网关提供测试 Key 对应的模型目录、Pi 工具调用回复和客户端协议回复。Skill 接口返回 404，以覆盖随包 Skill 回退。CLI 制品从清单中的地址下载并校验。八项验收独立报告结果，失败时可从 Actions 的 `desktop-diagnostics` 制品查看界面状态、截图和日志。测试包启用 `desktop-e2e` Cargo feature 以信任一次性测试证书并操作 WebView。发布标签仍会构建六个标准安装包，全部八项通过后才发布。
+本地 HTTPS 网关提供测试 Key 对应的模型目录、Pi 工具调用回复和客户端协议回复。测试网关从仓库读取单文件 Skill，通过发布版使用的 HTTPS 接口返回其完整 Markdown。CLI 制品从清单中的地址下载并校验。八项验收独立报告结果，失败时可从 Actions 的 `desktop-diagnostics` 制品查看界面状态、截图和日志。测试包启用 `desktop-e2e` Cargo feature 以信任一次性测试证书并操作 WebView。发布标签仍会构建六个标准安装包，全部八项通过后才发布。
 
 需要联调三个线上 Skill 接口时，先在桌面端连接有对应权限的 API Key，设置 `AGENT_INIT_LIVE_SETUP=1`，运行 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib setup::catalog::remote::tests::live_setup_with_saved_connection -- --ignored --exact --nocapture`。该测试只读取清单并验证本机的目标选择。
 

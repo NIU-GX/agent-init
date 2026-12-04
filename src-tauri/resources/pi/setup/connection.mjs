@@ -1,3 +1,5 @@
+import { at, bindKey, changedPaths, encodeConfig, fileKeyPlatform, keyPath, keyTemplate,
+  matchesKeyConfig, parseConfig, renderEdit, setPath } from "./key-config.mjs";
 import { isDeepStrictEqual } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
@@ -138,7 +140,7 @@ function helperCommand(ctx) {
     : "'" + ctx.helper.replaceAll("'", "'\\''") + "'";
   return path + " --client-credential " + ctx.platform;
 }
-function checkEnvironment(ctx) {
+function checkEnvironment(ctx, keyHash) {
   const e = engine(ctx);
   if (e === "antigravity") {
     if (Object.entries(process.env).some(([name, value]) =>
@@ -167,7 +169,12 @@ function checkEnvironment(ctx) {
             "GEMINI_CLI_CUSTOM_HEADERS",
           ]
         : [];
-  if (names.some((n) => process.env[n])) throw new Error("configConflict");
+  for (const name of names) {
+    const value = process.env[name];
+    if (!value) continue;
+    if (name === "ANTHROPIC_AUTH_TOKEN" && keyHash && checksum(value) === keyHash) continue;
+    throw Error("configConflict");
+  }
   const base = process.env[e === "claude" ? "ANTHROPIC_BASE_URL" : "GOOGLE_GEMINI_BASE_URL"];
   if (e !== "codex" && base && base.replace(/\/$/, "") !== ctx.binding.baseUrl.replace(/\/$/, ""))
     throw new Error("configConflict");
@@ -182,12 +189,14 @@ function routing(settings, env) {
     env: (env || "").split(/\r?\n/).filter((s) => routingLine.test(s)),
   };
 }
-function checkConnection(ctx, texts, model, bridge, entry) {
-  checkEnvironment(ctx);
+function checkConnection(ctx, texts, model, bridge, entry, keyHash) {
+  checkEnvironment(ctx, keyHash);
   const e = engine(ctx),
     base = ctx.binding.baseUrl.replace(/\/$/, "");
   let valid = false;
-  if (e === "antigravity") {
+  if (fileKeyPlatform(ctx.platform) && keyHash) {
+    valid = matchesKeyConfig(ctx, parseConfig(ctx.platform, texts[0]), model, keyHash, checksum);
+  } else if (e === "antigravity") {
     const settings = parseJson(texts[1]), marker = parseJson(texts[2]);
     const [url, key] = (texts[3] || "").split("\n");
     valid = ctx.binding.protocol === "gemini" && !parseJson(texts[0]).gateway?.enabled &&
@@ -246,43 +255,8 @@ function checkConnection(ctx, texts, model, bridge, entry) {
 // 只交付当前连接。模型编辑草稿时即便误删无关设置，也不能覆盖用户档案。
 function unrelatedSettings(ctx, text) {
   const e = engine(ctx);
-  const settings = e === "codex" ? Bun.TOML.parse(text || "") : parseJson(text);
-  if (e === "codex") {
-    delete settings.model;
-    delete settings.model_provider;
-    const providers = settings.model_providers;
-    if (providers?.token_matrix) {
-      for (const k of [
-        "name",
-        "base_url",
-        "wire_api",
-        "auth",
-        "env_key",
-        "experimental_bearer_token",
-        "requires_openai_auth",
-        "http_headers",
-        "env_http_headers",
-        "aws",
-      ])
-        delete providers.token_matrix[k];
-      if (!Object.keys(providers.token_matrix).length) delete providers.token_matrix;
-    }
-    if (providers && !Object.keys(providers).length) delete settings.model_providers;
-  } else if (e === "claude") {
-    delete settings.model;
-    delete settings.apiKeyHelper;
-    if (settings.env) {
-      for (const key of Object.keys(settings.env)) {
-        if (
-          /^(ANTHROPIC_(BASE_URL|AUTH_TOKEN|API_KEY|CUSTOM_HEADERS|MODEL|DEFAULT_.*MODEL.*)|CLAUDE_CODE_(OAUTH_TOKEN|USE_BEDROCK|USE_VERTEX|USE_FOUNDRY|SUBAGENT_MODEL))$/.test(
-            key,
-          )
-        )
-          delete settings.env[key];
-      }
-      if (!Object.keys(settings.env).length) delete settings.env;
-    }
-  } else if (e === "antigravity") {
+  const settings = parseJson(text);
+  if (e === "antigravity") {
     delete settings.gateway;
     delete settings.models;
   } else {
@@ -330,10 +304,15 @@ async function keepBackups(ctx, saved) {
   if (last && (last.length !== saved.length || last.some((item, index) => item.path !== saved[index].path)))
     throw Error("configConflict");
   // 连续重新配置时只保留第一次的原件，避免额外保存已经生效的凭据。
-  const continuous = last && last.every((item, i) => item.after === saved[i].before);
+  const continuous = last && !!last[0].keyHash === !!saved[0].keyHash && last.every((item, i) => item.after === saved[i].before);
   if (continuous) {
     for (const [i, item] of last.entries()) {
       item.after = saved[i].after;
+      if (saved[i].keyHash) {
+        item.keyHash = saved[i].keyHash;
+        item.keyFields = { ...item.keyFields, ...saved[i].keyFields };
+        delete item.removedKey;
+      }
       if (saved[i].undoFields) item.undoFields = { ...item.undoFields, ...saved[i].undoFields };
     }
   } else {
@@ -345,9 +324,23 @@ async function keepBackups(ctx, saved) {
   if (continuous) await removeBackups(saved);
 }
 
-function restoreText(item, original, current) {
-  if (current === original || item.before === item.after) return current;
+function restoreText(item, original, current, platform, rollback = false) {
+  if (current === original || (item.before === item.after && !item.removedKey)) return current;
   if ((current === null ? null : checksum(current)) === item.after) return original;
+  if (item.keyFields && current !== null) {
+    const doc = parseConfig(platform, current), baseline = parseConfig(platform, original);
+    for (const [encoded, expected] of Object.entries(item.keyFields)) {
+      const path = JSON.parse(encoded), value = at(doc, path), old = at(baseline, path);
+      if (isDeepStrictEqual(value, old)) continue;
+      const removed = item.removedKey && encoded === JSON.stringify(keyPath(platform)) && value === undefined;
+      if (!removed && fieldHash(value) !== expected) {
+        if (rollback) continue;
+        throw Error("restoreConflict");
+      }
+      setPath(doc, path, old, baseline);
+    }
+    return isDeepStrictEqual(doc, baseline) ? original : renderEdit(platform, current, doc);
+  }
   // 保留客户端自行写入的插件、主题等 JSON 字段。TOML 的注释与排版也属于用户。
   if (!item.undoFields || current === null) throw Error("restoreConflict");
   const doc = parseJson(current), old = parseJson(original);
@@ -360,18 +353,22 @@ function restoreText(item, original, current) {
   return isDeepStrictEqual(doc, old) ? original : JSON.stringify(doc, null, 2) + "\n";
 }
 
-export async function restoreConfig(root, platform) {
+async function recoveryContext(root, platform, history) {
   const protocol = { codex: "responses", claude: "messages", antigravity: "gemini" }[platform];
   if (!protocol) throw Error("restoreConflict");
+  const pending = history.layers ? null : await read(pendingPath({ root, platform }));
+  const directory = history.desktopDirectory ?? (pending && JSON.parse(pending)[0]?.desktopDirectory) ?? null;
+  if (directory !== null && !/^\.[a-z][a-z0-9-]{0,63}$/.test(directory)) throw Error("restoreConflict");
+  return { root, platform, target: { connection: { protocol }, lifecycle: { desktop: { configDirectory: directory } } } };
+}
+
+export async function restoreConfig(root, platform) {
   const path = historyPath({ root, platform });
   let raw = await read(path);
-  // 还原可能已完成，而宿主仍需重试清理密钥或安装记录。
-  if (!raw) return;
-  const history = JSON.parse(raw);
-  const directory = history.desktopDirectory;
-  if (directory !== null && !/^\.[a-z][a-z0-9-]{0,63}$/.test(directory)) throw Error("restoreConflict");
-  const ctx = { root, platform, target: { connection: { protocol }, lifecycle: { desktop: { configDirectory: directory } } } };
+  const history = parseJson(raw);
+  const ctx = await recoveryContext(root, platform, history);
   await recover(ctx);
+  if (!raw) return;
   const paths = configPaths(ctx);
   if (platform === "antigravity") paths.push(...recordedProfiles(history.layers.at(-1).slice(4).map(item => item.path)));
   let current = await Promise.all(paths.map(path => readState(ctx, path)));
@@ -384,7 +381,7 @@ export async function restoreConfig(root, platform) {
       if (item.path !== paths[i] || !/^[a-zA-Z0-9-]+$/.test(item.id)) throw Error("restoreConflict");
       const old = item.before === null ? null : await read(item.path + "." + item.id + ".bak");
       if (item.before !== null && (old === null || checksum(old) !== item.before)) throw Error("restoreConflict");
-      next[i] = restoreText(item, old, current[i]);
+      next[i] = restoreText(item, old, current[i], platform);
     }
     plans.push({ before: current, after: next, layer });
     current = next;
@@ -425,12 +422,14 @@ async function recover(ctx) {
     const matches = current !== null && checksum(current) === item.after;
     const backup = item.path + "." + item.id + ".bak";
     const removed = current === null && item.after === null && item.before !== null;
-    if (!matches && !removed && (current === null || (!oldAgy && !item.fields))) continue;
+    if (!matches && !removed && (current === null || (!oldAgy && !item.fields && !item.keyFields))) continue;
     const original = item.before === null ? null : await read(backup);
     if (item.before !== null && (original === null || checksum(original) !== item.before))
       throw Error("configConflict");
     let restored = original;
-    if (!matches && !removed) {
+    if (!matches && !removed && item.keyFields) {
+      restored = restoreText(item, original, current, ctx.platform, true);
+    } else if (!matches && !removed) {
       const doc = parseJson(current), old = parseJson(original);
       if (oldAgy) {
         if (!isDeepStrictEqual(doc, { ...old, modelProvider: "gemini" })) continue;
@@ -472,7 +471,15 @@ async function savePending(ctx, files, texts) {
             .map((name) => [name, fieldHash(parseJson(texts[i])[name])])),
         }),
       };
-      if (ctx.platform === "claude" || (ctx.platform === "antigravity" && i < 3)) {
+      if (fileKeyPlatform(ctx.platform)) {
+        const old = parseConfig(ctx.platform, file.before), after = parseConfig(ctx.platform, texts[i]);
+        item.desktopDirectory = ctx.target.lifecycle?.desktop?.configDirectory ?? null;
+        const credentialPath = keyPath(ctx.platform);
+        item.keyHash = checksum(at(after, credentialPath));
+        item.keyFields = Object.fromEntries(changedPaths(old, after)
+          .map(path => [JSON.stringify(path), fieldHash(at(after, path))]));
+        item.keyFields[JSON.stringify(credentialPath)] = fieldHash(at(after, credentialPath));
+      } else if (ctx.platform === "antigravity" && i < 3) {
         const old = parseJson(file.before), after = parseJson(texts[i]);
         const keys = [...new Set([...Object.keys(old), ...Object.keys(after)])];
         item.undoFields = Object.fromEntries(keys.filter(k => !isDeepStrictEqual(old[k], after[k]))
@@ -492,27 +499,11 @@ async function savePending(ctx, files, texts) {
 
 function connectionDraft(ctx, originals) {
   const e = engine(ctx);
-  if (e === "codex") {
-    const doc = Bun.TOML.parse(originals[0] || "");
-    const provider = doc.model_providers?.token_matrix || {};
-    const fields = ["name", "base_url", "wire_api"];
-    const lines = [];
-    for (const key of ["model", "model_provider"]) {
-      if (typeof doc[key] === "string") lines.push(key + " = " + JSON.stringify(doc[key]));
-    }
-    lines.push("[model_providers.token_matrix]");
-    for (const key of fields) {
-      if (typeof provider[key] === "string") lines.push(key + " = " + JSON.stringify(provider[key]));
-    }
-    return [lines.join("\n") + "\n"];
+  if (fileKeyPlatform(ctx.platform)) {
+    return [encodeConfig(ctx.platform, keyTemplate(ctx, ctx.binding.model))];
   }
   const doc = parseJson(originals[0]);
   if (e === "antigravity") return [JSON.stringify({modelProvider: "gemini"}, null, 2)];
-  if (e === "claude") {
-    return [
-      JSON.stringify({ model: doc.model, env: { ANTHROPIC_BASE_URL: doc.env?.ANTHROPIC_BASE_URL } }, null, 2),
-    ];
-  }
   const gateway = (originals[1] || "")
     .split(/\r?\n/)
     .filter((line) => /^\s*(?:export\s+)?GOOGLE_GEMINI_BASE_URL\s*=/.test(line));
@@ -571,50 +562,12 @@ async function mergeDrafts(ctx, files, model) {
   const texts = await Promise.all(files.map((f) => read(f.draft)));
   if (texts.some((t) => t === null)) throw Error("profileWrite");
   // 配置草稿仅包含连接字段。无关字段及已有密钥始终留在扩展内部。
+  const before = files[0].before;
+  if (fileKeyPlatform(ctx.platform)) {
+    return [bindKey(ctx, before, texts[0], model, process.env.TOKEN_MATRIX_API_KEY)];
+  }
   if (Object.keys(unrelatedSettings(ctx, texts[0])).length) throw Error("configConflict");
-  const e = engine(ctx),
-    before = files[0].before || "";
-  if (e === "codex") {
-    const draft = Bun.TOML.parse(texts[0]),
-      original = Bun.TOML.parse(before);
-    const merged = unrelatedSettings(ctx, before);
-    merged.model = draft.model;
-    merged.model_provider = draft.model_provider;
-    merged.model_providers ??= {};
-    merged.model_providers.token_matrix = {
-      ...merged.model_providers.token_matrix,
-      ...draft.model_providers?.token_matrix,
-    };
-    if (isDeepStrictEqual(original, merged)) return [before];
-    // 对常见布局保留其他区段的原始注释。内联表和带引号的键由 TOML 编码器处理。
-    let section = "";
-    const rest = before.split(/\r?\n/).filter((line) => {
-      const header = line.match(/^\s*\[\[?([^\]]+)\]\]?\s*(?:#.*)?$/);
-      if (header) section = header[1].trim();
-      if (/^model_providers\s*\.\s*["']?token_matrix["']?(?:\s*\.|$)/.test(section)) return false;
-      return section || !/^\s*(?:model|model_provider)\s*=/.test(line);
-    });
-    const top = Bun.TOML.stringify({ model: merged.model, model_provider: merged.model_provider });
-    const provider = Bun.TOML.stringify({
-      model_providers: { token_matrix: merged.model_providers.token_matrix },
-    });
-    const patched = top + "\n" + rest.join("\n") + "\n" + provider;
-    try {
-      if (isDeepStrictEqual(Bun.TOML.parse(patched), merged)) return [patched];
-    } catch {
-      /* 支持合法的内联结构和点号键。 */
-    }
-    return [Bun.TOML.stringify(merged)];
-  }
-  const draft = parseJson(texts[0]),
-    original = parseJson(before);
-  if (e === "claude") {
-    const preserved = unrelatedSettings(ctx, before);
-    preserved.model = draft.model;
-    preserved.apiKeyHelper = draft.apiKeyHelper;
-    preserved.env = { ...preserved.env, ...draft.env };
-    return [JSON.stringify(preserved, null, 2) + "\n"];
-  }
+  const draft = parseJson(texts[0]), original = parseJson(before);
   original.model = { ...original.model, name: draft.model?.name };
   original.security ??= {};
   original.security.auth = { ...original.security.auth, selectedType: draft.security?.auth?.selectedType };
@@ -643,8 +596,7 @@ export async function drafts(ctx, workspace) {
     files,
     info: {
       drafts: files.map((f) => f.draft).filter(Boolean),
-      helper: ctx.helper,
-      helperCommand: engine(ctx) === "claude" ? helperCommand(ctx) : undefined,
+
       binding: ctx.binding,
     },
   };
@@ -728,22 +680,23 @@ export async function prepareGemini(ctx, workspace, params, signal, progress) {
       "GOOGLE_GEMINI_BASE_URL=" + ctx.binding.baseUrl + "\nTOKEN_MATRIX_GEMINI_AUTH=gemini-api-key\n",
     ),
   ]);
-  return verifyClient(ctx, stage, { ...entry, candidate: params.candidate }, signal, undefined, progress);
+  return verifyClient(ctx, stage, { ...entry, candidate: params.candidate }, signal, progress);
 }
 
-export async function verifyClient(ctx, stage, params, signal, hostRequest, progress = () => {}) {
+export async function verifyClient(ctx, stage, params, signal, progress = () => {}) {
   if (!stage) throw new Error("connectionFilesRequired");
   const { files } = stage;
   const model = selectedModel(ctx, params);
   const texts = await mergeDrafts(ctx, files, model);
-  if (!isDeepStrictEqual(unrelatedSettings(ctx, files[0].before), unrelatedSettings(ctx, texts[0])))
+  if (!fileKeyPlatform(ctx.platform) && !isDeepStrictEqual(unrelatedSettings(ctx, files[0].before), unrelatedSettings(ctx, texts[0])))
     throw Error("configConflict");
   if (files.length === 2) {
     const unrelated = (text) => (text || "").split(/\r?\n/).filter((s) => s.trim() && !routingLine.test(s));
     if (!isDeepStrictEqual(unrelated(files[1].before), unrelated(texts[1]))) throw Error("configConflict");
   }
-  checkConnection(ctx, texts, model);
-  const entry = await identify(ctx, params.program, params.script, signal);
+  const keyHash = fileKeyPlatform(ctx.platform) ? checksum(process.env.TOKEN_MATRIX_API_KEY) : undefined;
+  checkConnection(ctx, texts, model, undefined, undefined, keyHash);
+  const entry = await identify(ctx, params.program, params.script, signal, params.version);
   const args = entry.script ? [entry.script] : [...(entry.probeArgs ?? entry.args ?? [])];
   let found = entry.version;
   if (!found) {
@@ -754,7 +707,8 @@ export async function verifyClient(ctx, stage, params, signal, hostRequest, prog
   if (
     !found ||
     compare(found, ctx.target.lifecycle?.minimum ?? ctx.target.version) < 0 ||
-    compare(found, ctx.target.lifecycle?.maximum ?? ctx.target.version) > 0
+    (!(ctx.target.kind === "cli" && ["claude-code", "antigravity-cli"].includes(ctx.target.product)) &&
+      compare(found, ctx.target.lifecycle?.maximum ?? ctx.target.version) > 0)
   )
     throw new Error("versionMismatch");
   const gemini = engine(ctx) === "gemini";
@@ -804,7 +758,6 @@ export async function verifyClient(ctx, stage, params, signal, hostRequest, prog
         entry,
         args,
         signal,
-        hostRequest,
         bridge,
         hook,
       );
@@ -834,7 +787,7 @@ export async function verifyClient(ctx, stage, params, signal, hostRequest, prog
   throw last;
 }
 
-async function probeClient(ctx, files, texts, model, entry, baseArgs, signal, hostRequest, bridge, hook) {
+async function probeClient(ctx, files, texts, model, entry, baseArgs, signal, bridge, hook) {
   const args = [...baseArgs];
   // Gemini 向上寻找最近的 .gemini/.env。在选定的用户目录下建空项目，确保读取本次绑定。
   const probeRoot = engine(ctx) === "gemini" ? dirname(dirname(files[0].path)) : tmpdir();
@@ -842,7 +795,6 @@ async function probeClient(ctx, files, texts, model, entry, baseArgs, signal, ho
   const temp = await mkdtemp(join(probeRoot, ".setup-probe-"));
   let saved, finishGemini;
   try {
-    if (["codex", "claude"].includes(engine(ctx))) await hostRequest("activate_credential");
     signal?.throwIfAborted();
     saved = await savePending(ctx, files, texts);
     for (const [i, file] of files.entries()) {
@@ -923,7 +875,7 @@ async function probeClient(ctx, files, texts, model, entry, baseArgs, signal, ho
         if (i >= 3) await replaceState(ctx, file.path, file.before, texts[i]);
       }
     }
-    checkConnection(ctx, await Promise.all(files.map((f) => readState(ctx, f.path))), model, bridge, entry);
+    checkConnection(ctx, await Promise.all(files.map((f) => readState(ctx, f.path))), model, bridge, entry, saved[0].keyHash);
     const verified = { ...entry, model, ...(bridge && { bridge }) };
     if (finishGemini) {
       const marker = join(ctx.root, "gemini-pi-binding.json");
@@ -951,7 +903,16 @@ async function probeClient(ctx, files, texts, model, entry, baseArgs, signal, ho
       if (finishGemini) await finishGemini(false);
     } finally {
       try {
-        if (saved) await recover(ctx);
+        if (saved) {
+          await recover(ctx);
+          if (saved[0].keyFields) {
+            // 客户端可在失败的探针中写入无关偏好；下一候选应基于回滚后的档案重试。
+            const file = files[0], current = await read(file.path);
+            const baseline = parseConfig(ctx.platform, file.before), restored = parseConfig(ctx.platform, current);
+            const paths = Object.keys(saved[0].keyFields).map(path => JSON.parse(path));
+            if (paths.every(path => isDeepStrictEqual(at(restored, path), at(baseline, path)))) file.before = current;
+          }
+        }
       } finally {
         // Windows 版 agy 的辅助进程可能在主进程退出后短暂占用工作目录。
         for (let retry = 0; ; retry++) {
@@ -968,8 +929,10 @@ async function probeClient(ctx, files, texts, model, entry, baseArgs, signal, ho
   }
 }
 
-export async function validateLaunch(ctx, previous) {
-  const current = await identify(ctx, previous.program, previous.script);
+export async function validateLaunch(ctx, previous, keyHash) {
+  const fileCredential = ctx.fileCredential || ctx.keyTemplate; // 兼容旧安装记录
+  if (fileCredential && !keyHash) throw Error("configConflict");
+  const current = await identify(ctx, previous.program, previous.script, undefined, previous.version, previous);
   if (
     JSON.stringify(current.hashes) !== JSON.stringify(previous.hashes) ||
     current.probeHash !== previous.probeHash ||
@@ -983,6 +946,7 @@ export async function validateLaunch(ctx, previous) {
     previous.model,
     previous.bridge,
     previous,
+    fileCredential ? keyHash : undefined,
   );
   if (previous.bridge) {
     const bridge = previous.bridge;
@@ -1003,6 +967,29 @@ export async function validateLaunch(ctx, previous) {
     );
     if (!isDeepStrictEqual(hashes, bridge.hashes)) throw Error("instanceChanged");
   }
+}
+
+export async function removeFileKey(root, platform) {
+  const historyFile = historyPath({ root, platform });
+  const raw = await read(historyFile);
+  const history = parseJson(raw);
+  const ctx = await recoveryContext(root, platform, history);
+  await recover(ctx);
+  const item = history.layers?.at(-1)?.[0];
+  if (!item?.keyHash) return;
+  const [path] = configPaths(ctx);
+  if (item.path !== path) throw Error("configConflict");
+  const current = await read(path), doc = parseConfig(platform, current);
+  const field = keyPath(platform), key = at(doc, field);
+  if (key === undefined) return;
+  if (typeof key !== "string" || checksum(key) !== item.keyHash) throw Error("configConflict");
+  // 先记下主动移除，以便在两次写入之间退出后仍能重试或恢复。
+  if (!item.removedKey) {
+    item.removedKey = true;
+    await replace(historyFile, raw, JSON.stringify(history));
+  }
+  setPath(doc, field, undefined);
+  await replace(path, current, renderEdit(platform, current, doc));
 }
 
 export async function removeAgyKey(root) {

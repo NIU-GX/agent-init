@@ -2,11 +2,13 @@ import { Type } from "@earendil-works/pi-ai";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { drafts, prepareGemini, verifyClient } from "./connection.mjs";
+import { locateAgy } from "./identity.mjs";
 import { fetchArtifact, shell } from "./setup-runtime.mjs";
 
 export default function (pi) {
   const ctx = JSON.parse(readFileSync(join(process.cwd(), "setup-context.json"), "utf8"));
   const workspace = process.cwd();
+  const agy = ctx.platform === "antigravity" && ctx.target.product === "antigravity-cli";
   let stage;
   const secrets = Object.entries(process.env)
     .filter(([name, value]) => /(?:TOKEN|API_KEY|PASSWORD|CUSTOM_HEADERS)/i.test(name) && value?.length >= 5)
@@ -67,7 +69,7 @@ export default function (pi) {
   );
   tool(
     "connection_files",
-    "取得本次连接的用户配置草稿路径及凭据引用。用文件工具编辑草稿，verify_client 将在验收时合并生效。",
+    "取得本次连接的用户配置草稿路径。用文件工具编辑草稿，verify_client 将在验收时合并生效。",
     {},
     async () => {
       stage ??= await drafts(ctx, workspace);
@@ -93,7 +95,7 @@ export default function (pi) {
         [
           "unknownSource",
           "discoveryFailed",
-          "versionTooNew",
+          ...((agy || ctx.target.product === "claude-code") && ctx.target.kind === "cli" ? [] : ["versionTooNew"]),
           "updateUnavailable",
           "updaterBlocked",
           "updatePermission",
@@ -119,7 +121,7 @@ export default function (pi) {
     },
     async (_id, { cause }) => ({ ...result({ cause }, { cause }), terminate: true }),
   );
-  async function verificationResult(action, signal, context) {
+  async function verificationResult(action) {
     try {
       const entry = await action();
       if (!entry)
@@ -129,12 +131,12 @@ export default function (pi) {
         });
       return { ...result({ status: "ready" }, { verified: entry }), terminate: true };
     } catch (error) {
-      if (!signal?.aborted && !["gemini", "antigravity"].includes(ctx.platform)) await context.ui.input("release_credential", "");
       const cause = /^[A-Za-z][A-Za-z0-9]{1,40}$/.test(error.message) ? error.message : "probeResponse";
       return result(
         {
           status: "failed",
           cause,
+          ...(cause === "clientVersionRequired" && { message: "请将实际 claude --version 的三段数字作为 version 再次调用 verify_client。" }),
           ...(cause === "geminiRecoveryFailed" && {
             message:
               "已尝试清单中的连接协议。若有尚未尝试的兼容候选，可带 candidate 调用 prepare_gemini 再验证。",
@@ -153,41 +155,35 @@ export default function (pi) {
         script: Type.Optional(Type.String()),
         candidate: Type.Optional(Type.Integer({ minimum: 1 })),
       },
-      async (_id, params, signal, update, context) => {
+      async (_id, params, signal, update) => {
         return verificationResult(
           () =>
             prepareGemini(ctx, workspace, params, signal, (details) =>
               update?.(result("准备 Gemini", details)),
             ),
-          signal,
-          context,
         );
       },
     );
   }
   tool(
     "verify_client",
-    "通过实际客户端验收配置。Codex Desktop 提供桌面启动程序绝对路径，在 Linux 提供 flatpak 路径，适配器会验证同一桌面发行包中的运行时。Antigravity CLI 提供原生 agy 路径，保留 connection_files 生成的 Gemini API Key 模式 settings.json 草稿。Node 客户端传实际 node 和 npm 包声明的 script 入口。更换客户端模型时传候选编号。",
+    "通过实际客户端验收配置。Codex Desktop 提供桌面启动程序绝对路径，在 Linux 提供 flatpak 路径，适配器会验证同一桌面发行包中的运行时。Antigravity CLI 首次空参数调用，自动查找 agy 并按官方制品核实自动更新，也可提供原生路径。Node 客户端传实际 node 和 npm 包声明的 script 入口。更换客户端模型时传候选编号。",
     {
-      program: Type.String(),
+      program: agy ? Type.Optional(Type.String()) : Type.String(),
+      version: Type.Optional(Type.String({ description: "Claude Code 原生入口实际版本，例如 2.1.334，用于核对对应版本的官方制品。" })),
       script: Type.Optional(Type.String()),
       candidate: Type.Optional(Type.Integer({ minimum: 1 })),
     },
-    async (_id, params, signal, update, context) =>
-      verificationResult(
-        () =>
-          verifyClient(
-            ctx,
-            stage,
-            params,
-            signal,
-            async () => {
-              if ((await context.ui.input("activate_credential", "")) !== "ok") throw Error("storage");
-            },
-            (details) => update?.(result("验证客户端连接", details)),
-          ),
-        signal,
-        context,
-      ),
+    async (_id, params, signal, update) => verificationResult(async () => {
+      if (agy) {
+        const program = params.program ?? await locateAgy(process.env.PATH || "",
+          join(ctx.root, "pi-clients", "antigravity", ctx.target.version));
+        if (!program) return null;
+        if (!params.program) update?.(result("检查已有 agy", { phase: "detect", preparation: "reuse" }));
+        params = { ...params, program };
+        stage ??= await drafts(ctx, workspace);
+      }
+      return verifyClient(ctx, stage, params, signal, (details) => update?.(result("验证客户端连接", details)));
+    }),
   );
 }

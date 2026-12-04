@@ -19,7 +19,7 @@
 - Windows：Visual Studio C++ Build Tools（MSVC 与 Windows SDK）及 WebView2。
 - macOS：Xcode Command Line Tools。
 - Linux：按发行版安装 Tauri 所需的 WebKitGTK 等系统依赖。
-- 密钥存储：Windows 使用 Credential Manager，macOS 使用 Keychain；Linux 使用 Secret Service，需可用的用户 D-Bus 会话与密钥环服务，并安装 libdbus 开发依赖（Debian/Ubuntu：`libdbus-1-dev`、`pkg-config`）。存储不可用时不降级保存明文凭据。
+- 安装助手的账号密钥存储：Windows 使用 Credential Manager，macOS 使用 Keychain；Linux 使用 Secret Service，需可用的用户 D-Bus 会话与密钥环服务，并安装 libdbus 开发依赖（Debian/Ubuntu：`libdbus-1-dev`、`pkg-config`）。存储不可用时不降级保存明文凭据。
 - 完整系统依赖说明：https://v2.tauri.app/start/prerequisites/
 
 ## 开发
@@ -89,9 +89,11 @@ package.json 中通过 overrides 将 OpenSpec 的间接依赖 cross-spawn 固定
 
 首次打开桌面客户端，粘贴 Token Matrix API Key 并点击「连接并查看平台」。桌面端按模型清单的 `family` 展示平台。同一家族只显示一张卡片，副标题显示该家族 Skill 为本机选中的客户端。验证成功的 Key 保存在系统凭据库，重启会自动复验。点击「更换 API Key」可切换连接，新密钥验证失败时仍保留原密钥。旧版各平台保存的是同一把密钥时会自动复验并迁移；有多把不同密钥时需要选择其中一把重新连接。
 
-桌面开发版与发布版均使用同一组固定接口。`GET https://token-matrix.com/v1/models` 返回模型记录，`id` 为模型标识，`family` 为平台类型，`tools` 列出该模型支持的工具。只有同时匹配所选平台和工具的文本模型才进入该客户端的候选清单。
+配置 Codex 或 Claude 时，Skill 会将当前 Key 分别写入用户级 `config.toml` 的 `model_providers.OpenAI.experimental_bearer_token` 或 `settings.json` 的 `env.ANTHROPIC_AUTH_TOKEN`。配置文件及其恢复备份可能包含密钥。更换安装助手的 Key 后，在对应客户端点击「重新配置客户端」，验证成功后新建会话。
 
-| 平台 family | 远程安装目标 | 本地备用客户端 | 同域 Skill 路由 |
+开发版与发布版共用模型目录。`GET https://token-matrix.com/v1/models` 返回模型记录，`id` 为模型标识，`family` 为平台类型，`tools` 列出该模型支持的工具。只有同时匹配所选平台和工具的文本模型才进入该客户端的候选清单。
+
+| 平台 family | 远程安装目标 | 开发客户端 | 同域 Skill 路由 |
 | --- | --- | --- | --- |
 | `gpt` | Codex CLI | Codex Desktop | `GET /v1/setup/chatgpt` |
 | `claude` | Claude Code | Claude Code | `GET /v1/setup/claude` |
@@ -99,7 +101,7 @@ package.json 中通过 overrides 将 OpenSpec 的间接依赖 cross-spawn 固定
 
 Skill 请求携带与模型列表相同的 `Authorization: Bearer <Key>`。接口返回 JSON 对象，`object` 为 `sub2api.setup_skill`，`platform` 对应路由末段，`data` 为 Markdown。桌面端从「发布清单」读取目标版本、安装渠道、主备下载地址和校验值，按本机系统、架构和模型权限选择目标。安装时按清单校验 SHA-256 或 SHA-512。
 
-当远程 Skill 返回 404、网络暂不可用或响应无法解析时，桌面端从 `setup-codex`、`setup-claude`、`setup-gemini` 三份本地 Skill 中读取安装说明和清单。Gemini 平台的 Antigravity CLI 和 Gemini CLI 共用 `setup-gemini`，按模型声明的工具选择目标。开发时使用仓库的 `skills/`，发布时使用安装包内的同一份资源。鉴权失败、明确撤回或有效清单没有本机目标时，页面显示原因。安装日志记录选用的来源。
+运行 `npm run tauri dev` 时，平台列表和安装任务直接读取仓库 `skills/setup-*/SKILL.md`。每个平台的安装说明和 JSON 发布清单都在同一个文件中。运行 `npm run tauri build` 生成的应用只从上表的 HTTPS 接口取得 Skill，安装包省去本地 Skill。远程获取失败时，界面显示对应原因，可重试。Gemini 平台的两个客户端共用一份 Skill，按模型支持的工具选择目标。安装日志中的 `skill.source` 记录所用来源。
 
 桌面开发和打包会先运行 `npm run pi:prepare`，按系统和架构获取 Pi v1.7.0 的官方压缩包，校验固定 SHA-256 后将可执行程序及资源放入应用。构建机可用 `PI_ARCHIVE_FILE` 指定已下载的同版本压缩包。Windows、macOS、Linux 各自在目标系统构建，支持 x64 和 arm64。
 

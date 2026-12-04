@@ -396,7 +396,7 @@ function cancelReplace() {
             <p v-if="readingPlatform" class="feedback" role="status"><span class="spinner" aria-hidden="true"></span>正在读取平台状态…</p>
             <div v-else class="key-form">
               <p>将复用已有客户端，按需安装或升级，并更新它的用户连接配置。验证会消耗少量模型额度。</p>
-              <p v-if="selected.available && selected.skillSource === 'local'" class="feedback" role="status">远程安装说明暂不可用，已选用本地 Skill。</p>
+              <p v-if="selected.available && selected.skillSource === 'local'" class="feedback" role="status">开发模式，已选用本地 Skill。</p>
               <p v-if="!selected.available" class="feedback" role="status">{{ selected.unavailableReason || "暂未提供适用于此设备的安装方案。" }}</p>
               <p v-if="error" class="error" role="alert">{{ error }}</p>
               <p v-if="notice" class="feedback" role="status">{{ notice }}</p>

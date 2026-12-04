@@ -105,9 +105,9 @@ def test_live(agent, executable, directory):
         entry = record["entry"]
         if record["key_hash"] != hashlib.sha256(key.encode()).hexdigest():
             raise RuntimeError("客户端安装记录与本次 Key 不符")
-        if entry["desktop"] != (agent == "codex") or not entry["model"]:
+        if entry["desktop"] != (record["context"]["target"]["kind"] == "desktop") or not entry["model"]:
             raise RuntimeError("客户端类型或模型不符合本项验收")
-        if agent == "codex":
+        if entry["desktop"]:
             if not entry.get("probeHash"):
                 raise RuntimeError("缺少桌面包内运行时探针记录")
             verify_window(entry["program"])

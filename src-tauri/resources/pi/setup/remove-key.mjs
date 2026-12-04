@@ -118,6 +118,9 @@ try {
   if (process.argv[4] === "restore" && process.argv[3] !== "gemini") {
     const { restoreConfig } = await import("./connection.mjs");
     await restoreConfig(root, process.argv[3]);
+  } else if (["codex", "claude"].includes(process.argv[3])) {
+    const { removeFileKey } = await import("./connection.mjs");
+    await removeFileKey(root, process.argv[3]);
   } else if (process.argv[3] === "antigravity") {
     const { removeAgyKey } = await import("./connection.mjs");
     await removeAgyKey(root);

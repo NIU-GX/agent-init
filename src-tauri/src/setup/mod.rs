@@ -1,4 +1,5 @@
 mod catalog;
+#[cfg(test)]
 mod credential;
 mod diagnostics;
 mod feedback;
@@ -42,7 +43,6 @@ pub struct Setup {
     jobs: Mutex<HashMap<String, Arc<task::Job>>>,
     client: Client,
     root: PathBuf,
-    skills_root: PathBuf,
     pi_binary: PathBuf,
     credential_change: Mutex<()>,
 }
@@ -90,28 +90,61 @@ impl Setup {
             jobs: Mutex::new(HashMap::new()),
             client,
             root: data.join("setup"),
-            skills_root: catalog::local::root(&resources),
             pi_binary: pi::binary_path(&resources),
             credential_change: Mutex::new(()),
         })
     }
 
-    async fn read_skill(&self, family: &str, key: &str) -> Result<catalog::Bundle> {
-        let endpoint = catalog::endpoint(family).ok_or("unavailable")?;
-        catalog::read_skill(&self.log, endpoint, self.client.get(endpoint), key).await
+    async fn resolve_skill(
+        &self,
+        group: &models::ModelFamily,
+        key: &str,
+    ) -> Result<(
+        &'static catalog::Client,
+        catalog::ResolvedSkill,
+        &'static str,
+    )> {
+        let (source, result) = if cfg!(all(dev, debug_assertions)) {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../skills");
+            (
+                "local",
+                catalog::local::local_client(&root, group, &self.log),
+            )
+        } else {
+            let endpoint = catalog::endpoint(&group.family).ok_or("unavailable")?;
+            let remote =
+                catalog::read_skill(&self.log, endpoint, self.client.get(endpoint), key).await;
+            (
+                "remote",
+                remote.and_then(|bundle| catalog::select_remote(bundle, group)),
+            )
+        };
+        let (client, skill) = result.inspect_err(|why| {
+            self.log.write(
+                "WARN",
+                "skill.source",
+                format_args!("{} 来源={source}，读取失败（{why}）", group.family),
+            );
+        })?;
+        self.log.write(
+            "INFO",
+            "skill.source",
+            format_args!("{}/{} 已选择 Skill，来源={source}", group.family, client.id),
+        );
+        Ok((client, skill, source))
     }
 
     async fn list_families(&self, families: &[models::ModelFamily], key: &str) -> Result<Value> {
         // 每个家族最多读取一次，权限清单中没有的家族不会收到请求。
         let read = |family: &'static str| async move {
-            if families.iter().any(|c| c.family == family) {
-                Some(self.read_skill(family, key).await)
+            if let Some(group) = families.iter().find(|c| c.family == family) {
+                Some(self.resolve_skill(group, key).await)
             } else {
                 None
             }
         };
         let (gpt, claude, gemini) = tokio::join!(read("gpt"), read("claude"), read("gemini"));
-        let bundles: HashMap<_, _> = [("gpt", gpt), ("claude", claude), ("gemini", gemini)]
+        let mut bundles: HashMap<_, _> = [("gpt", gpt), ("claude", claude), ("gemini", gemini)]
             .into_iter()
             .filter_map(|(family, result)| result.map(|r| (family, r)))
             .collect();
@@ -119,11 +152,8 @@ impl Setup {
         let mut platforms = Vec::with_capacity(families.len());
         for group in families {
             let result = bundles
-                .get(group.family.as_str())
-                .ok_or("unknownTool")
-                .and_then(|remote| {
-                    catalog::local::select(remote, &self.skills_root, group, &self.log)
-                });
+                .remove(group.family.as_str())
+                .unwrap_or(Err("unknownTool"));
             match result {
                 Err("invalidKey") => return Err("invalidKey"),
                 Err("unavailable" | "unknownTool" | "withdrawnSkill") | Ok(_) => (),
@@ -132,11 +162,12 @@ impl Setup {
             let reason = result.as_ref().err().copied().map(|code| match code {
                 "unknownTool" => "当前版本尚未适配此工具或平台。",
                 "withdrawnSkill" => "安装服务已撤回此平台的 Skill（HTTP 410）。",
-                "localSkillMissing" => "远程 Skill 暂不可用，当前版本缺少此工具的本地 Skill。",
+                "missingSkill" => "安装服务尚未发布此平台的 Skill（HTTP 404）。",
+                "localSkillMissing" => "开发目录缺少此工具的本地 Skill。",
                 "localSkillUnavailable" => {
-                    "远程 Skill 暂不可用，本地 Skill 尚未提供此工具在当前系统与架构上的安装方案。"
+                    "本地 Skill 尚未提供此工具在当前系统与架构上的安装方案。"
                 }
-                "localSkillInvalid" => "远程 Skill 暂不可用，本地 Skill 的内容有误。",
+                "localSkillInvalid" => "本地 Skill 的内容有误。",
                 "unavailable" => "Skill 暂无同时匹配本机和当前模型权限的安装目标。",
                 "skillPermission" => "当前密钥没有读取此平台 Skill 的权限。",
                 "rateLimited" => "Skill 服务请求过于频繁，请稍后重试。",
@@ -278,12 +309,20 @@ impl Setup {
             &self.log,
         )
         .await?;
-        let remote = self.read_skill(family, &credential).await;
-        let (client, skill, _) =
-            catalog::local::select(&remote, &self.skills_root, &models.group, &self.log)?;
+        let (client, skill, source) = self.resolve_skill(&models.group, &credential).await?;
         if client.id != platform || kind.is_some_and(|expected| expected != skill.target.kind) {
             return Err("skillChanged");
         }
+        let (minimum, maximum) = skill.target.bounds()?;
+        self.log.write(
+            "INFO",
+            "setup.target",
+            format_args!(
+                "{platform} 来源={source}，目标版本={}，最低版本={minimum}，最高版本={}",
+                skill.target.version,
+                maximum.map_or_else(|| "不限".into(), |v| v.to_string())
+            ),
+        );
         let mut startup = models.startup.iter();
         let mut last_failure = None;
         let (pi_model, workspace) = loop {
@@ -602,7 +641,7 @@ pub async fn setup_execute(
             }
             record
                 .entry
-                .check_connection(&setup.pi_binary, &record.context)
+                .check_connection(&setup.pi_binary, &record.context, &record.key_hash)
                 .await?;
             let agy_root = (platform == "antigravity").then_some(setup.root.as_path());
             record
@@ -647,9 +686,7 @@ pub async fn setup_execute(
             }
             let root = &setup.root;
             let _lock = client_lock(root, platform)?;
-            if restore || platform == "gemini" || platform == "antigravity" {
-                launch::clean_connection(&setup.pi_binary, root, platform, restore).await?;
-            }
+            launch::clean_connection(&setup.pi_binary, root, platform, restore).await?;
             match client_key_entry(platform)?.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => (),
                 Err(_) => return Err("storage"),
@@ -692,4 +729,55 @@ pub(super) fn client_lock(root: &std::path::Path, platform: &str) -> Result<std:
         .map_err(|_| "storage")?;
     lock.try_lock().map_err(|_| "clientBusy")?;
     Ok(lock)
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn listing_uses_only_the_builds_skill_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        // 模拟不可用的远程网关。即使仓库中的 Claude Skill 完整，发布模式也应报告错误。
+        let client = Client::builder()
+            .no_proxy()
+            .resolve("token-matrix.com", listener.local_addr().unwrap())
+            .timeout(std::time::Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let setup = Setup {
+            log: Arc::new(Diagnostics::new(dir.path())),
+            jobs: Mutex::default(),
+            client,
+            root: dir.path().into(),
+            pi_binary: PathBuf::new(),
+            credential_change: Mutex::new(()),
+        };
+        let group = models::ModelFamily {
+            family: "claude".into(),
+            family_name: "Claude".into(),
+            tools: vec!["Claude Code".into()],
+        };
+        let listing = setup.list_families(&[group], "fixture-only").await.unwrap();
+        let platform = &listing["platforms"][0];
+        if cfg!(all(dev, debug_assertions)) {
+            assert_eq!(platform["skillSource"], "local");
+            assert_eq!(platform["available"], true);
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        } else {
+            assert_eq!(platform["available"], false);
+            assert!(
+                platform["unavailableReason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("远程 Skill")
+            );
+            assert!(listener.accept().is_ok());
+        }
+    }
 }

@@ -31,7 +31,7 @@ pub struct Inspection {
     pub product: String,
     pub required_version: String,
     pub compatible_minimum: String,
-    pub compatible_maximum: String,
+    pub compatible_maximum: Option<String>,
     pub terminal_visible: Option<bool>,
     pub installation_error: Option<&'static str>,
     pub user_config: Value,
@@ -208,10 +208,9 @@ impl Installation {
                 .clone(),
             compatible_maximum: self
                 .target
-                .lifecycle
-                .as_ref()
-                .map_or(&self.target.version, |l| &l.maximum)
-                .clone(),
+                .bounds()
+                .ok()
+                .and_then(|(_, max)| max.map(|v| v.to_string())),
             terminal_visible: installed_client
                 .as_ref()
                 .filter(|_| self.target.kind == "cli")

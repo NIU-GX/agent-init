@@ -27,10 +27,7 @@
     "active": true,
     "targets": "all",
     "resources": {
-      "resources/pi/": "pi/",
-      "../skills/setup-codex/": "skills/setup-codex/",
-      "../skills/setup-claude/": "skills/setup-claude/",
-      "../skills/setup-gemini/": "skills/setup-gemini/"
+      "resources/pi/": "pi/"
     },
     "icon": [
       "icons/32x32.png",

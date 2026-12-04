@@ -91,11 +91,8 @@ async fn choose_at_gateway(
             format_args!("Pi 返回越界编号 {candidate}，候选数={}", candidates.len()),
         );
     })?;
-    let skill_name = skill.bundle.manifest["name"]
-        .as_str()
-        .ok_or("invalidManifest")?;
     write_binding(
-        &workspace.path().join(skill_name),
+        workspace.path(),
         &skill.target.connection,
         &skill.target.connection.protocol,
         model,
@@ -230,11 +227,14 @@ pub(super) fn prepare(
         .and_then(|_| fs::write(agent.join("models.json"), config.to_string()))
         .and_then(|_| {
             fs::write(
-                skill_dir.join("manifest.json"),
-                skill.bundle.manifest.to_string(),
+                &skill_file,
+                format!(
+                    "{}\n\n## 发布清单\n\n```json\n{}\n```\n",
+                    skill.bundle.instructions.trim_end(),
+                    skill.bundle.manifest
+                ),
             )
         })
-        .and_then(|_| fs::write(&skill_file, &skill.bundle.instructions))
         .map_err(|_| "piWorkspace")?;
 
     let command = rpc_command(binary, dir, &skill_file, key, model, gateway, false);
@@ -385,16 +385,12 @@ pub(super) async fn run_skill(job: &Job, key: &str) -> Result<()> {
     let provider = &config["providers"][PROVIDER];
     let gateway = provider["baseUrl"].as_str().ok_or("piGateway")?;
     let api = provider["api"].as_str().ok_or("piProtocol")?;
-    let helper = std::env::var_os("APPIMAGE")
-        .map(PathBuf::from)
-        .filter(|p| cfg!(target_os = "linux") && p.is_absolute() && p.is_file())
-        .or_else(|| std::env::current_exe().ok())
-        .ok_or("storage")?;
     let binding: Value = serde_json::from_slice(
-        &fs::read(skill_dir.join("client-model.json")).map_err(|_| "piWorkspace")?,
+        &fs::read(dir.join("client-model.json")).map_err(|_| "piWorkspace")?,
     )
     .map_err(|_| "piWorkspace")?;
-    let context = json!({"platform":job.platform,"target":job.target,"root":job.root,"helper":helper,"binding":binding,"piProtocol":api,"candidates":job.candidates});
+    let file_credential = matches!(job.platform.as_str(), "codex" | "claude");
+    let context = json!({"platform":job.platform,"target":job.target,"root":job.root,"binding":binding,"fileCredential":file_credential,"piProtocol":api,"candidates":job.candidates});
     let mut command = rpc_command(
         &job.binary,
         dir,
@@ -428,13 +424,17 @@ pub(super) async fn run_skill(job: &Job, key: &str) -> Result<()> {
     .await
     .map_err(|_| "piTimeout")??;
     let prompt = format!(
-        "{}\n本次任务：{}。工作目录是临时目录，用户目录和 PATH 由工具提供。用 read、write、edit 和 run_command 实施 Skill；用 fetch_artifact 获取远程 Skill 清单声明的制品，connection_files 准备配置草稿，verify_client 在普通环境验收。旧版 Skill 的 inspect、detect 等词表示阶段，通过当前工具实施。使用 setup_progress 报告阶段。{}",
+        "{}\n本次任务：{}。工作目录是临时目录，用户目录和 PATH 由工具提供。用 read、write、edit 和 run_command 实施 Skill；用 fetch_artifact 获取本次 Skill 清单声明的制品，connection_files 准备配置草稿，verify_client 在普通环境验收。旧版 Skill 的 inspect、detect 等词表示阶段，通过当前工具实施。使用 setup_progress 报告阶段。{}",
         job.instructions,
         context,
         if job.platform == "gemini" && job.target.kind == "cli" {
             "Gemini CLI 首次直接调用 prepare_gemini 空参数，工具可复用已有安装并自动修复协议。"
+        } else if job.target.product == "claude-code" && job.target.kind == "cli" {
+            "本次 Claude Code 兼容策略取 lifecycle.minimum（缺省取 target.version），所有达到或高于最低版本的官方客户端直接复用，即使旧 Skill 正文写有上限也适用。请解析 claude --version 的三段数字，随 program、可选 script 一起传给 verify_client 的 version 参数。connection_files 已准备好本次连接草稿。"
+        } else if matches!(job.platform.as_str(), "codex" | "claude") {
+            "按所选 Skill 安装或复用客户端。connection_files 已生成当前版本的用户级配置草稿。保留占位 Key，直接使用 verify_client 合并配置并验证；切换候选模型时传 candidate。"
         } else if job.platform == "antigravity" {
-            "当前 agy 适配器使用 Gemini API Key 模式。connection_files 已准备好 modelProvider=gemini 的草稿，保留它；不要自行修改用户配置或凭据。取得已核实的原生 agy 路径后直接调用 verify_client；它使用本次绑定的模型、真实网关及系统用户环境完成验证。"
+            "首次直接空参数调用 verify_client。宿主会查找普通 agy 入口并核对清单或 Google 官方稳定版制品，支持自动更新后等于或高于最低版本的客户端。旧目录名或旧摘要与当前文件不同，仍须交给此工具核验。返回 inspectRequired 时按 Skill 定位或安装。当前 agy 适配器使用 Gemini API Key 模式。connection_files 已准备好 modelProvider=gemini 的草稿，保留它；不要自行修改用户配置或凭据。取得已核实的原生 agy 路径后直接调用 verify_client；它使用本次绑定的模型、真实网关及系统用户环境完成验证。"
         } else {
             ""
         }
@@ -451,7 +451,6 @@ pub(super) async fn run_skill(job: &Job, key: &str) -> Result<()> {
         .map_err(|_| "piRpc")?;
     let mut continuations = 0;
     let mut cause = "skillIncomplete";
-    let mut credential = None;
     let mut calls = 0;
     let session_start = Instant::now();
     let mut timings = std::collections::HashMap::new();
@@ -481,28 +480,6 @@ pub(super) async fn run_skill(job: &Job, key: &str) -> Result<()> {
                     (Some(429), _) | (_, "请求受限") => cause = "rateLimited",
                     _ => (),
                 }
-            }
-            Some("extension_ui_request")
-                if event["method"] == "input" && event["title"] == "activate_credential" =>
-            {
-                if credential.is_none() {
-                    credential = super::credential::ActiveKey::bind(&job.platform, key)?;
-                }
-                let reply = json!({"type":"extension_ui_response","id":event["id"],"value":"ok"});
-                stdin
-                    .write_all(format!("{reply}\n").as_bytes())
-                    .await
-                    .map_err(|_| "piRpc")?;
-            }
-            Some("extension_ui_request")
-                if event["method"] == "input" && event["title"] == "release_credential" =>
-            {
-                credential.take();
-                let reply = json!({"type":"extension_ui_response","id":event["id"],"value":"ok"});
-                stdin
-                    .write_all(format!("{reply}\n").as_bytes())
-                    .await
-                    .map_err(|_| "piRpc")?;
             }
             Some("tool_execution_start") => {
                 let tool = match name {
@@ -652,16 +629,13 @@ pub(super) async fn run_skill(job: &Job, key: &str) -> Result<()> {
                             Some(&entry.model),
                             key,
                         );
-                        if let Some(active) = &mut credential {
-                            active.commit();
-                        }
                         super::installed::Installed {
                             family: family.into(),
                             key_hash: super::installed::key_hash(key),
                             started_at: job.snapshot()["startedAt"].as_u64().unwrap_or_default(),
                             entry,
                             context: json!({"platform": job.platform, "target": job.target, "root":job.root,
-                                "helper": helper, "binding": binding}),
+                                "binding": binding, "fileCredential": file_credential}),
                         }.save(&job.root, &job.platform)?;
                         job.ready();
                         return Ok(());
@@ -1076,10 +1050,17 @@ mod tests {
                 .await
                 .unwrap();
         let workspace = workspace.unwrap();
-        let binding: Value = serde_json::from_slice(
-            &fs::read(workspace.path().join("setup-gemini/client-model.json")).unwrap(),
-        )
-        .unwrap();
+        assert_eq!(
+            fs::read_dir(workspace.path().join("setup-gemini"))
+                .unwrap()
+                .count(),
+            1
+        );
+        let markdown = fs::read_to_string(workspace.path().join("setup-gemini/SKILL.md")).unwrap();
+        assert!(markdown.contains("## 发布清单"));
+        let binding: Value =
+            serde_json::from_slice(&fs::read(workspace.path().join("client-model.json")).unwrap())
+                .unwrap();
         assert_eq!(
             binding,
             json!({"model":"gemini-second","protocol":"gemini","baseUrl":"https://token-matrix.com"})

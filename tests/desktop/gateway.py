@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from uuid import uuid4
 
-from agents import AGENTS, PI_MODEL, catalog, configuration, install_command
+from agents import AGENTS, PI_MODEL, catalog, install_command, skill_markdown
 
 
 HOST = "token-matrix.com"
@@ -55,6 +55,10 @@ class Handler(BaseHTTPRequestHandler):
             self.reply({}, status=401)
         elif self.path == "/v1/models":
             self.reply(catalog(self.server.agent))
+        elif self.path in ("/v1/setup/chatgpt", "/v1/setup/claude", "/v1/setup/gemini"):
+            route = self.path.rsplit("/", 1)[1]
+            data = skill_markdown("codex" if route == "chatgpt" else route)
+            self.reply({"object": "sub2api.setup_skill", "platform": route, "data": data})
         else:
             self.reply({}, status=404)
 
@@ -107,12 +111,8 @@ class Handler(BaseHTTPRequestHandler):
                     print("安装命令失败", result["stderr"], flush=True)
                     name, args = "setup_failure", {"cause": "updateUnavailable"}
             elif previous == "connection_files":
-                if self.server.agent == "antigravity":
-                    name, args = "verify_client", self.server.entry
-                else:
-                    info = json.loads(result)
-                    name, args = "write", {"path": info["drafts"][0], "content": configuration(self.server.agent, info)}
-            elif previous == "write":
+                info = json.loads(result)
+                assert info["drafts"]
                 name, args = "verify_client", self.server.entry
             else:
                 print("客户端验收失败", result, flush=True)

@@ -11,6 +11,18 @@ pub(super) fn bundle(markdown: &str) -> Result<Bundle> {
     if instructions.trim().is_empty() {
         return Err("invalidSkill");
     }
+    let release = release.trim();
+    if let Some(json) = release.strip_prefix("```json\n") {
+        let raw = json.strip_suffix("\n```").ok_or("invalidManifest")?;
+        let manifest: Value = serde_json::from_str(raw).map_err(|_| "invalidManifest")?;
+        if !manifest["targets"].is_array() {
+            return Err("invalidManifest");
+        }
+        return Ok(Bundle {
+            manifest,
+            instructions: instructions.trim_end().into(),
+        });
+    }
     let field = |prefix: &str| {
         release
             .lines()
@@ -21,7 +33,13 @@ pub(super) fn bundle(markdown: &str) -> Result<Bundle> {
     let product = quoted(product_line)?;
     let version = after(product_line, "目标版本 ")?;
     let minimum = after(product_line, "minimum ")?;
-    let maximum = after(product_line, "maximum ")?;
+    let maximum = if matches!(product, "claude-code" | "antigravity-cli")
+        && !product_line.contains("maximum ")
+    {
+        None
+    } else {
+        Some(after(product_line, "maximum ")?)
+    };
     let channels: Vec<_> = product_line
         .split_once("渠道 ")
         .ok_or("invalidManifest")?

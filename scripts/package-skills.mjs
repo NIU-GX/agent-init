@@ -72,7 +72,8 @@ export function validateManifest(manifest, directory) {
     requireValue(matches(target.adapter, id) && target.adapter.startsWith(client + '-' + target.kind + '-'), '适配器必须属于目标客户端和形态');
     if (target.lifecycle !== undefined) {
       const { minimum, maximum, channels, desktop } = target.lifecycle;
-      fields(target.lifecycle, ['minimum', 'maximum', 'channels'], ['desktop']);
+      const openEnded = target.kind === 'cli' && ['claude-code', 'antigravity-cli'].includes(target.product);
+      fields(target.lifecycle, openEnded ? ['minimum', 'channels'] : ['minimum', 'maximum', 'channels'], openEnded ? ['maximum', 'desktop'] : ['desktop']);
       const parts = value => value.split('.').map(BigInt);
       const less = (a, b) => {
         const right = parts(b);
@@ -80,8 +81,8 @@ export function validateManifest(manifest, directory) {
         const i = left.findIndex((n, i) => n !== right[i]);
         return i >= 0 && left[i] < right[i];
       };
-      requireValue([minimum, maximum, target.version].every(v => matches(v, version)) &&
-        !less(target.version, minimum) && !less(maximum, target.version), '发布版本须位于兼容范围内');
+      requireValue([minimum, target.version].every(v => matches(v, version)) &&
+        !less(target.version, minimum) && (maximum === undefined || (matches(maximum, version) && !less(maximum, target.version))), '发布版本须位于兼容范围内');
       const allowed = target.kind === 'desktop' ? { windows: ['winget', 'msstore'], macos: ['homebrew'], linux: ['flatpak'] }[target.os]
         : ['managed', 'npm', ...(target.product === 'claude-code' ? ['native'] : [])];
       requireValue(Array.isArray(channels) && channels.length && new Set(channels).size === channels.length &&
@@ -118,18 +119,23 @@ export function validateManifest(manifest, directory) {
   }
 }
 
+export function parseSkill(markdown) {
+  const parts = markdown.replaceAll('\r\n', '\n').split('\n## 发布清单\n');
+  const block = parts.length === 2 && /^```json\n([\s\S]+)\n```$/.exec(parts[1].trim());
+  requireValue(block && parts[0].trim(), 'Skill 需要安装说明和一个 JSON 发布清单');
+  return { manifest: JSON.parse(block[1]), instructions: parts[0].trimEnd() };
+}
+
 export async function readBundles(root = sourceRoot) {
   const bundles = [];
   // 浏览器预览从本地 Skill 目录打包安装说明和清单。
   for (const directory of ['setup-claude', 'setup-codex', 'setup-gemini']) {
     const folder = join(root, directory);
     requireValue((await lstat(folder)).isDirectory(), 'Skill 目录不能是链接');
-    for (const file of ['manifest.json', 'SKILL.md']) {
-      requireValue((await lstat(join(folder, file))).isFile(), '只接受普通文件 ' + file);
-    }
-    const manifest = JSON.parse(await readFile(join(folder, 'manifest.json'), 'utf8'));
+    const file = join(folder, 'SKILL.md');
+    requireValue((await lstat(file)).isFile(), '只接受普通文件 ' + file);
+    const { manifest, instructions } = parseSkill(await readFile(file, 'utf8'));
     validateManifest(manifest, directory);
-    const instructions = (await readFile(join(folder, 'SKILL.md'), 'utf8')).replaceAll('\r\n', '\n');
     const frontmatter = /^---\n([\s\S]+?)\n---\n([\s\S]+)$/.exec(instructions);
     requireValue(frontmatter && frontmatter[1].split('\n').includes('name: ' + directory) &&
       /^description: \S.+$/m.test(frontmatter[1]) && frontmatter[2].trim(), '无效的 Skill 入口 ' + directory);

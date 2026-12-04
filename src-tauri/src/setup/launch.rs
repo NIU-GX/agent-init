@@ -47,7 +47,12 @@ impl VerifiedEntry {
         Ok(())
     }
 
-    pub async fn check_connection(&self, binary: &Path, context: &serde_json::Value) -> Result<()> {
+    pub async fn check_connection(
+        &self,
+        binary: &Path,
+        context: &serde_json::Value,
+        key_hash: &str,
+    ) -> Result<()> {
         use tokio::io::AsyncWriteExt;
         let mut command = tokio::process::Command::new(binary);
         command
@@ -73,8 +78,10 @@ impl VerifiedEntry {
             .take()
             .ok_or("launch")?
             .write_all(
-                &serde_json::to_vec(&serde_json::json!({"context":context, "verified":self}))
-                    .map_err(|_| "launch")?,
+                &serde_json::to_vec(
+                    &serde_json::json!({"context":context, "verified":self,"keyHash":key_hash}),
+                )
+                .map_err(|_| "launch")?,
             )
             .await
             .map_err(|_| "launch")?;
@@ -201,6 +208,8 @@ pub async fn clean_connection(
 ) -> Result<()> {
     if !restore {
         let (binding, recovery) = match platform {
+            "codex" => ("connection-codex.saved", "connection-codex.pending"),
+            "claude" => ("connection-claude.saved", "connection-claude.pending"),
             "gemini" => ("gemini-pi-binding.json", "gemini-native-binding"),
             "antigravity" => (
                 "antigravity-gateway-binding.json",

@@ -97,7 +97,7 @@ test("更换失败保留原连接，成功后按新权限显示平台，刷新�
 });
 
 for (const hasLocal of [true, false]) {
-  test(`远程 Skill 获取失败，本地目标${hasLocal ? "可用时允许安装" : "缺失时显示原因"}`, async ({ page }) => {
+  test(`开发模式的本地目标${hasLocal ? "可用时允许安装" : "缺失时显示原因"}`, async ({ page }) => {
     await page.addInitScript((available: boolean) => {
       Reflect.set(window, "isTauri", true);
       Reflect.set(window, "__TAURI_INTERNALS__", {

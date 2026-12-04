@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import { parseSkill } from "../../scripts/package-skills.mjs";
+import { createHash, randomUUID } from "node:crypto";
 import { agyProfiles, environmentFile, profileBlock, userEnvironment } from "../../src-tauri/resources/pi/setup/agy-environment.mjs";
 // 在随包 Pi 的 Bun 运行时验证配置格式、客户端探针和移除凭据，使用隔离的用户目录。
 import assert from "node:assert/strict";
@@ -12,6 +13,7 @@ import {
   drafts,
   restoreConfig,
   removeAgyKey,
+  removeFileKey,
   prepareGemini,
   verifyClient,
   validateLaunch,
@@ -56,6 +58,7 @@ if(args[0] === "exec"){
 function context(platform, protocol) {
   return {
     platform,
+    fileCredential: platform === "codex" || platform === "claude",
     root,
     helper,
     target: { ...target, connection: { protocol } },
@@ -89,37 +92,34 @@ async function checkCodex() {
   await mkdir(process.env.CODEX_HOME, { recursive: true });
   await writeFile(active, 'theme = "dark"\n');
   const staged = await drafts(ctx, root);
-  const text = `model = "fixture-model"
-model_provider = "token_matrix"
-
-[model_providers.token_matrix]
-base_url = "https://token-matrix.com/v1"
-wire_api = "responses"
-
-[model_providers.token_matrix.auth]
-command = ${JSON.stringify(helper)}
-args = ["--client-credential","codex"]
-`;
-  assert.ok(!(await readFile(staged.info.drafts[0], "utf8")).includes("theme"));
-  await writeFile(staged.info.drafts[0], text);
-  let activated = false;
-  const entry = await verifyClient(ctx, staged, { program: node, script }, undefined, async () => {
-    activated = true;
-  });
-  assert.ok(activated);
-  assert.equal(Bun.TOML.parse(await readFile(active, "utf8")).theme, "dark");
-  await validateLaunch(ctx, entry);
+  const draft = await readFile(staged.info.drafts[0], "utf8");
+  assert.ok(draft.includes("<YOUR_API_KEY>") && !draft.includes(key) && !draft.includes("theme"));
+  const entry = await verifyClient(ctx, staged, { program: node, script });
+  const data = Bun.TOML.parse(await readFile(active, "utf8"));
+  assert.equal(data.theme, "dark");
+  assert.equal(data.model_provider, "OpenAI");
+  assert.equal(data.model_providers.OpenAI.experimental_bearer_token, key);
+  assert.equal(data.model_providers.OpenAI.model_catalog_url, "https://token-matrix.com/v1/models");
+  await validateLaunch(ctx, entry, createHash("sha256").update(process.env.TOKEN_MATRIX_API_KEY).digest("hex"));
   const installed = await readFile(active, "utf8");
-  const preparedAgain = await drafts(ctx, root);
-  await writeFile(preparedAgain.info.drafts[0], text);
-  await verifyClient(ctx, preparedAgain, { program: node, script }, undefined, async () => {});
-  await writeFile(active, text.replace("fixture-model", "another-model"));
-  await assert.rejects(validateLaunch(ctx, entry), /configConflict/);
+  await verifyClient(ctx, await drafts(ctx, root), { program: node, script });
+  assert.equal(await readFile(active, "utf8"), installed);
+  process.env.TOKEN_MATRIX_API_KEY = key + "-rotated";
+  await verifyClient(ctx, await drafts(ctx, root), { program: node, script });
+  const rotated = await readFile(active, "utf8");
+  assert.equal(Bun.TOML.parse(rotated).model_providers.OpenAI.experimental_bearer_token, key + "-rotated");
+  const history = JSON.parse(await readFile(join(root, "connection-codex.saved"), "utf8"));
+  assert.equal(history.layers.length, 1);
+  await writeFile(active, rotated.replace(key + "-rotated", "user-owned"));
+  await assert.rejects(validateLaunch(ctx, entry, createHash("sha256").update(process.env.TOKEN_MATRIX_API_KEY).digest("hex")), /configConflict/);
+  await assert.rejects(removeFileKey(root, "codex"), /configConflict/);
   await assert.rejects(restoreConfig(root, "codex"), /restoreConflict/);
-  assert.ok((await readFile(active, "utf8")).includes("another-model"));
-  await writeFile(active, installed);
+  await writeFile(active, rotated + '\n[plugins.example]\nenabled = true\n');
+  await removeFileKey(root, "codex");
+  assert.equal(Bun.TOML.parse(await readFile(active, "utf8")).model_providers.OpenAI.experimental_bearer_token, undefined);
   await restoreConfig(root, "codex");
-  assert.equal(await readFile(active, "utf8"), 'theme = "dark"\n');
+  assert.deepEqual(Bun.TOML.parse(await readFile(active, "utf8")), { theme: "dark", plugins: {example: {enabled:true}} });
+  process.env.TOKEN_MATRIX_API_KEY = key;
   await assert.rejects(readFile(join(root, "connection-codex.saved")), { code: "ENOENT" });
 }
 async function checkGemini() {
@@ -171,9 +171,7 @@ async function checkGemini() {
     staged.info.drafts[1],
     "GOOGLE_GEMINI_BASE_URL=https://token-matrix.com\nTOKEN_MATRIX_GEMINI_AUTH=gemini-api-key\n",
   );
-  const entry = await verifyClient(ctx, staged, { program: node, script }, undefined, () =>
-    assert.fail("意外使用桌面凭据助手"),
-  );
+  const entry = await verifyClient(ctx, staged, { program: node, script });
   assert.equal(entry.model, model);
   const settings = join(profile, ".gemini/settings.json"),
     vault = join(profile, ".gemini/fixture-vault.json");
@@ -188,7 +186,7 @@ async function checkGemini() {
   const second = await drafts(ctx, root);
   for (const [i, draft] of second.info.drafts.entries())
     await writeFile(draft, await readFile(staged.info.drafts[i]));
-  await verifyClient(ctx, second, { program: node, script }, undefined, () => assert.fail());
+  await verifyClient(ctx, second, { program: node, script });
   const restore = () => execFileSync(process.execPath, [remove, root, "gemini", "restore"],
     { env: { ...process.env, BUN_BE_BUN: "1" } });
   const installedEnv = await readFile(envFile, "utf8");
@@ -288,7 +286,7 @@ async function checkAntigravity() {
     assert.equal(version.code, 0);
     ctx.target.version = version.stdout.trim();
     ctx.target.artifact = { sha256: await digest(program), install: { operation: "copyExecutable" } };
-    const verify = async () => verifyClient(ctx, await drafts(ctx, root), { program }, undefined, () => assert.fail("不需要密钥助手"));
+    const verify = async () => verifyClient(ctx, await drafts(ctx, root), { program });
     const launcher = windows ? join(root, "agy.ps1") : join(root, "terminal", "antigravity", "agy");
     if (!windows) await mkdir(join(root, "terminal", "antigravity"), { recursive: true });
     const oldLauncher = windows ? "\uFEFF# Token Matrix / Antigravity CLI\r\n" : "#!/bin/sh\n# Token Matrix / Antigravity CLI\n";
@@ -360,7 +358,7 @@ async function checkAntigravity() {
   }
 }
 async function checkPublicGemini() {
-  const manifest = await Bun.file(new URL("../../skills/setup-gemini/manifest.json", import.meta.url)).json();
+  const { manifest } = parseSkill(await readFile(new URL("../../skills/setup-gemini/SKILL.md", import.meta.url), "utf8"));
   const os = { win32: "windows", darwin: "macos", linux: "linux" }[process.platform];
   const ctx = context("gemini", "gemini");
   ctx.target = manifest.targets.find((t) => t.product === "gemini-cli" && t.os === os && t.arch === process.arch);
@@ -480,7 +478,7 @@ async function checkPublicGemini() {
       stage.info.drafts[1],
       "GOOGLE_GEMINI_BASE_URL=" + ctx.binding.baseUrl + "\nTOKEN_MATRIX_GEMINI_AUTH=gemini-api-key\n",
     );
-    const entry = await verifyClient(ctx, stage, { program, script }, undefined, () => assert.fail());
+    const entry = await verifyClient(ctx, stage, { program, script });
     assert.ok(requests > 0);
     await validateLaunch(ctx, entry);
     nativeStatus = 400;
@@ -557,7 +555,6 @@ async function checkPublicGemini() {
         staging,
         { program, script },
         undefined,
-        () => assert.fail(),
         (e) => attempts.push(e.protocol),
       );
     }

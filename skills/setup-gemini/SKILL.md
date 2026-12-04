@@ -13,8 +13,8 @@ description: 用户在安装助手选择 Gemini 并提交 Token Matrix API Key �
 
 ### 检测与安装
 
-1. 通过 `setup_progress` 报告 `detect`。使用 `run_command` 查找 PATH 和用户安装目录中的 agy，包括 `~/.local/bin`、`root/bin` 以及 `root/pi-clients/antigravity`。解析符号链接或包装器，确定实际原生可执行文件。Windows 用 `Get-Command agy.exe -All` 查找原生程序。Unix 用 `command -v`。若存在多个相互冲突的入口或无法核实来源，报告 `unknownSource` 并保留原安装。
-2. 对已有入口，按清单制品核对实际程序内容后运行 `--version`。Windows 可直接比较可执行文件的 SHA-256；macOS 和 Linux 与已校验压缩包中的 `antigravity` 成员比较。兼容版本报告 `preparation=reuse`。高于上限时报告 `versionTooNew`。已有低版本仅在能根据本应用此前记录核实该安装和原渠道时升级，并报告 `upgrade`；来源不明或没有适用升级渠道时保留原安装并报告原因。
+1. 首先空参数调用 `verify_client({})`。宿主查找唯一的原生 agy，核实制品来源并使用当前绑定的模型验证连接。返回 ready 即完成。只有返回 inspectRequired 才需要手工定位入口。通过 `setup_progress` 报告 `detect`。使用 `run_command` 查找 PATH 和用户安装目录中的 agy，包括 `~/.local/bin`、`root/bin` 以及 `root/pi-clients/antigravity`。解析符号链接或包装器，确定实际原生可执行文件。Windows 用 `Get-Command agy.exe -All` 查找原生程序。Unix 用 `command -v`。若存在多个相互冲突的入口或无法核实来源，报告 `unknownSource` 并保留原安装。
+2. 找到原生入口后将绝对路径提交给 `verify_client`。agy 自动更新可能保留原版本目录。宿主先核对清单制品，摘要改变时使用 Google 对应系统和架构的稳定版清单核验。Windows 比对可执行文件，macOS 和 Linux 比对校验过的归档成员。核实达到或高于 `lifecycle.minimum` 的版本即可复用。已有低版本仅在能根据本应用此前记录核实该安装和原渠道时升级，并报告 `upgrade`；来源不明或没有适用升级渠道时保留原安装并报告原因。
 3. 确认缺失时报告 `preparation=install`。用 `fetch_artifact` 获取并校验本机目标的制品。Windows 按 `copyExecutable` 复制为 `agy.exe`。macOS 和 Linux 按 `extractExecutable` 仅提取 `target.artifact.install.member` 指定的普通文件，命名为 `agy` 并设置执行位。Linux 清单提供 glibc 发行版，musl 环境应报告当前目标不可用。
 4. 在 `root/pi-clients/antigravity` 的同卷暂存目录准备文件，核对 `--version` 后再切换到目标版本目录。将原生程序所在目录接入用户 PATH，或在已有用户命令目录建立指向它的符号链接。遇到旧版 Token Matrix 启动脚本时，先定位其指向的原生程序并核对摘要；验证工具会在成功后迁移带标记的旧入口。失败时清理本次暂存文件。需要更换既有受管版本时，保留旧入口直到新版本可正常调用。
 
@@ -50,3 +50,484 @@ Gemini CLI 的 npm 包是 `@google/gemini-cli`。受管理的新安装使用 `fe
 ### 验收
 
 只编辑工具返回的草稿，仅更改当前连接的字段，扩展会和已有用户配置合并。禁止读取、回显或向模型请求密钥正文。使用 `verify_client` 提交实际原生程序路径；对于 npm JS 入口，提交实际 Node 的 program 和包内 script。工具在空项目目录运行普通客户端，核对真实回复；失败时按诊断调整草稿或选择清单内的其他候选并复验。只有工具返回 ready 才算完成。已确认无法继续时，用 setup_failure 报告对应原因。
+
+## 发布清单
+
+```json
+{
+  "schemaVersion": 2,
+  "name": "setup-gemini",
+  "version": "2.1.0",
+  "platform": "gemini",
+  "displayName": "Gemini",
+  "steps": [
+    "detect",
+    "download",
+    "install",
+    "configure",
+    "verify"
+  ],
+  "targets": [
+    {
+      "os": "windows",
+      "arch": "x64",
+      "kind": "cli",
+      "product": "gemini-cli",
+      "version": "0.72.0",
+      "adapter": "gemini-cli-generative-ai",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "gemini",
+        "fallbackProtocols": ["openai-responses", "openai-completions"]
+      },
+      "artifact": {
+        "urls": [
+          "https://registry.npmjs.org/@google/gemini-cli/-/gemini-cli-0.72.0.tgz"
+        ],
+        "redirectOrigins": [],
+        "sha256": "ab9914c5947dd013afa8d8d9177d2950f3149a0ba7a211dcb2ea79ee97f3a236",
+        "install": {
+          "operation": "extractPackage"
+        }
+      },
+      "runtimes": [
+        {
+          "id": "node",
+          "version": "24.23.0",
+          "artifact": {
+            "urls": [
+              "https://nodejs.org/dist/v24.23.0/node-v24.23.0-win-x64.zip"
+            ],
+            "redirectOrigins": [],
+            "sha256": "7f8cb5585b380e593928948c25f94dedea987f5f5a8d51fbbf3b2a1511cc8772",
+            "install": {
+              "operation": "extractExecutable",
+              "member": "node-v24.23.0-win-x64/node.exe"
+            }
+          }
+        }
+      ],
+      "lifecycle": {
+        "minimum": "0.72.0",
+        "maximum": "0.72.0",
+        "channels": [
+          "npm",
+          "managed"
+        ]
+      }
+    },
+    {
+      "os": "windows",
+      "arch": "arm64",
+      "kind": "cli",
+      "product": "gemini-cli",
+      "version": "0.72.0",
+      "adapter": "gemini-cli-generative-ai",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "gemini",
+        "fallbackProtocols": ["openai-responses", "openai-completions"]
+      },
+      "artifact": {
+        "urls": [
+          "https://registry.npmjs.org/@google/gemini-cli/-/gemini-cli-0.72.0.tgz"
+        ],
+        "redirectOrigins": [],
+        "sha256": "ab9914c5947dd013afa8d8d9177d2950f3149a0ba7a211dcb2ea79ee97f3a236",
+        "install": {
+          "operation": "extractPackage"
+        }
+      },
+      "runtimes": [
+        {
+          "id": "node",
+          "version": "24.23.0",
+          "artifact": {
+            "urls": [
+              "https://nodejs.org/dist/v24.23.0/node-v24.23.0-win-arm64.zip"
+            ],
+            "redirectOrigins": [],
+            "sha256": "aae1d7736df4a9ba8d29aa4e15690b067f3444d19c1988ffddc9edfa7e9fc348",
+            "install": {
+              "operation": "extractExecutable",
+              "member": "node-v24.23.0-win-arm64/node.exe"
+            }
+          }
+        }
+      ],
+      "lifecycle": {
+        "minimum": "0.72.0",
+        "maximum": "0.72.0",
+        "channels": [
+          "npm",
+          "managed"
+        ]
+      }
+    },
+    {
+      "os": "macos",
+      "arch": "x64",
+      "kind": "cli",
+      "product": "gemini-cli",
+      "version": "0.72.0",
+      "adapter": "gemini-cli-generative-ai",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "gemini",
+        "fallbackProtocols": ["openai-responses", "openai-completions"]
+      },
+      "artifact": {
+        "urls": [
+          "https://registry.npmjs.org/@google/gemini-cli/-/gemini-cli-0.72.0.tgz"
+        ],
+        "redirectOrigins": [],
+        "sha256": "ab9914c5947dd013afa8d8d9177d2950f3149a0ba7a211dcb2ea79ee97f3a236",
+        "install": {
+          "operation": "extractPackage"
+        }
+      },
+      "runtimes": [
+        {
+          "id": "node",
+          "version": "24.23.0",
+          "artifact": {
+            "urls": [
+              "https://nodejs.org/dist/v24.23.0/node-v24.23.0-darwin-x64.tar.gz"
+            ],
+            "redirectOrigins": [],
+            "sha256": "fea7684ed898b204119a840a8283e7062eb61c5a185c1965996d2ebfc36ef666",
+            "install": {
+              "operation": "extractExecutable",
+              "member": "node-v24.23.0-darwin-x64/bin/node"
+            }
+          }
+        }
+      ],
+      "lifecycle": {
+        "minimum": "0.72.0",
+        "maximum": "0.72.0",
+        "channels": [
+          "npm",
+          "managed"
+        ]
+      }
+    },
+    {
+      "os": "macos",
+      "arch": "arm64",
+      "kind": "cli",
+      "product": "gemini-cli",
+      "version": "0.72.0",
+      "adapter": "gemini-cli-generative-ai",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "gemini",
+        "fallbackProtocols": ["openai-responses", "openai-completions"]
+      },
+      "artifact": {
+        "urls": [
+          "https://registry.npmjs.org/@google/gemini-cli/-/gemini-cli-0.72.0.tgz"
+        ],
+        "redirectOrigins": [],
+        "sha256": "ab9914c5947dd013afa8d8d9177d2950f3149a0ba7a211dcb2ea79ee97f3a236",
+        "install": {
+          "operation": "extractPackage"
+        }
+      },
+      "runtimes": [
+        {
+          "id": "node",
+          "version": "24.23.0",
+          "artifact": {
+            "urls": [
+              "https://nodejs.org/dist/v24.23.0/node-v24.23.0-darwin-arm64.tar.gz"
+            ],
+            "redirectOrigins": [],
+            "sha256": "fceeebf57c1f4f18aa6aa92114e60e3a55fa8a31210fffac52a2886b24a957c6",
+            "install": {
+              "operation": "extractExecutable",
+              "member": "node-v24.23.0-darwin-arm64/bin/node"
+            }
+          }
+        }
+      ],
+      "lifecycle": {
+        "minimum": "0.72.0",
+        "maximum": "0.72.0",
+        "channels": [
+          "npm",
+          "managed"
+        ]
+      }
+    },
+    {
+      "os": "linux",
+      "arch": "x64",
+      "kind": "cli",
+      "product": "gemini-cli",
+      "version": "0.72.0",
+      "adapter": "gemini-cli-generative-ai",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "gemini",
+        "fallbackProtocols": ["openai-responses", "openai-completions"]
+      },
+      "artifact": {
+        "urls": [
+          "https://registry.npmjs.org/@google/gemini-cli/-/gemini-cli-0.72.0.tgz"
+        ],
+        "redirectOrigins": [],
+        "sha256": "ab9914c5947dd013afa8d8d9177d2950f3149a0ba7a211dcb2ea79ee97f3a236",
+        "install": {
+          "operation": "extractPackage"
+        }
+      },
+      "runtimes": [
+        {
+          "id": "node",
+          "version": "24.23.0",
+          "artifact": {
+            "urls": [
+              "https://nodejs.org/dist/v24.23.0/node-v24.23.0-linux-x64.tar.xz"
+            ],
+            "redirectOrigins": [],
+            "sha256": "2fc22187ff0f84142061112bb34fa8e1f5161172f0735b8aa98ba45917fa2369",
+            "install": {
+              "operation": "extractExecutable",
+              "member": "node-v24.23.0-linux-x64/bin/node"
+            }
+          }
+        }
+      ],
+      "lifecycle": {
+        "minimum": "0.72.0",
+        "maximum": "0.72.0",
+        "channels": [
+          "npm",
+          "managed"
+        ]
+      }
+    },
+    {
+      "os": "linux",
+      "arch": "arm64",
+      "kind": "cli",
+      "product": "gemini-cli",
+      "version": "0.72.0",
+      "adapter": "gemini-cli-generative-ai",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "gemini",
+        "fallbackProtocols": ["openai-responses", "openai-completions"]
+      },
+      "artifact": {
+        "urls": [
+          "https://registry.npmjs.org/@google/gemini-cli/-/gemini-cli-0.72.0.tgz"
+        ],
+        "redirectOrigins": [],
+        "sha256": "ab9914c5947dd013afa8d8d9177d2950f3149a0ba7a211dcb2ea79ee97f3a236",
+        "install": {
+          "operation": "extractPackage"
+        }
+      },
+      "runtimes": [
+        {
+          "id": "node",
+          "version": "24.23.0",
+          "artifact": {
+            "urls": [
+              "https://nodejs.org/dist/v24.23.0/node-v24.23.0-linux-arm64.tar.xz"
+            ],
+            "redirectOrigins": [],
+            "sha256": "2887a787e600588c0bac69748f8544b5627aff1e6957634225e6f59940297d7b",
+            "install": {
+              "operation": "extractExecutable",
+              "member": "node-v24.23.0-linux-arm64/bin/node"
+            }
+          }
+        }
+      ],
+      "lifecycle": {
+        "minimum": "0.72.0",
+        "maximum": "0.72.0",
+        "channels": [
+          "npm",
+          "managed"
+        ]
+      }
+    },
+    {
+      "os": "windows",
+      "arch": "x64",
+      "kind": "cli",
+      "product": "antigravity-cli",
+      "version": "1.5.23",
+      "adapter": "antigravity-cli-gemini",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "gemini"
+      },
+      "artifact": {
+        "urls": [
+          "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.23-4790387785728000/windows-x64/cli_windows_x64.exe"
+        ],
+        "redirectOrigins": [],
+        "sha256": "02707ffb00b92c98e1dcfc86b3e0617fa8bc524b6860a4a79d5e93470ea78e9b",
+        "install": {
+          "operation": "copyExecutable"
+        }
+      },
+      "lifecycle": {
+        "minimum": "1.5.23",
+        "channels": [
+          "managed"
+        ]
+      }
+    },
+    {
+      "os": "windows",
+      "arch": "arm64",
+      "kind": "cli",
+      "product": "antigravity-cli",
+      "version": "1.5.23",
+      "adapter": "antigravity-cli-gemini",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "gemini"
+      },
+      "artifact": {
+        "urls": [
+          "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.23-4790387785728000/windows-arm/cli_windows_arm64.exe"
+        ],
+        "redirectOrigins": [],
+        "sha256": "9e1ab0875c5eb5f5746b974ac546d58c8db267c7da83f8b9d63eeefaa5b7cc23",
+        "install": {
+          "operation": "copyExecutable"
+        }
+      },
+      "lifecycle": {
+        "minimum": "1.5.23",
+        "channels": [
+          "managed"
+        ]
+      }
+    },
+    {
+      "os": "macos",
+      "arch": "x64",
+      "kind": "cli",
+      "product": "antigravity-cli",
+      "version": "1.5.23",
+      "adapter": "antigravity-cli-gemini",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "gemini"
+      },
+      "artifact": {
+        "urls": [
+          "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.23-4790387785728000/darwin-x64/cli_mac_x64.tar.gz"
+        ],
+        "redirectOrigins": [],
+        "sha256": "c71caa59a73d76a3fe06062dfed8ed3772366f76716d70f3933aadc109a7650f",
+        "install": {
+          "operation": "extractExecutable",
+          "member": "antigravity"
+        }
+      },
+      "lifecycle": {
+        "minimum": "1.5.23",
+        "channels": [
+          "managed"
+        ]
+      }
+    },
+    {
+      "os": "macos",
+      "arch": "arm64",
+      "kind": "cli",
+      "product": "antigravity-cli",
+      "version": "1.5.23",
+      "adapter": "antigravity-cli-gemini",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "gemini"
+      },
+      "artifact": {
+        "urls": [
+          "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.23-4790387785728000/darwin-arm/cli_mac_arm64.tar.gz"
+        ],
+        "redirectOrigins": [],
+        "sha256": "98bd322ad95bb05f874082d401d6948ccc1cf653333b4c3e9e0235f4f51da407",
+        "install": {
+          "operation": "extractExecutable",
+          "member": "antigravity"
+        }
+      },
+      "lifecycle": {
+        "minimum": "1.5.23",
+        "channels": [
+          "managed"
+        ]
+      }
+    },
+    {
+      "os": "linux",
+      "arch": "x64",
+      "kind": "cli",
+      "product": "antigravity-cli",
+      "version": "1.5.23",
+      "adapter": "antigravity-cli-gemini",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "gemini"
+      },
+      "artifact": {
+        "urls": [
+          "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.23-4790387785728000/linux-x64/cli_linux_x64.tar.gz"
+        ],
+        "redirectOrigins": [],
+        "sha256": "c393f8dbcfc97c1b240b7475500ae18779e84036169b388fabd13f19e29f955c",
+        "install": {
+          "operation": "extractExecutable",
+          "member": "antigravity"
+        }
+      },
+      "lifecycle": {
+        "minimum": "1.5.23",
+        "channels": [
+          "managed"
+        ]
+      }
+    },
+    {
+      "os": "linux",
+      "arch": "arm64",
+      "kind": "cli",
+      "product": "antigravity-cli",
+      "version": "1.5.23",
+      "adapter": "antigravity-cli-gemini",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "gemini"
+      },
+      "artifact": {
+        "urls": [
+          "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.23-4790387785728000/linux-arm/cli_linux_arm64.tar.gz"
+        ],
+        "redirectOrigins": [],
+        "sha256": "ddfafac9ff4370d5d47b62ce941c54489c2baa3d9dfce941807abe98102e9bd9",
+        "install": {
+          "operation": "extractExecutable",
+          "member": "antigravity"
+        }
+      },
+      "lifecycle": {
+        "minimum": "1.5.23",
+        "channels": [
+          "managed"
+        ]
+      }
+    }
+  ]
+}
+```

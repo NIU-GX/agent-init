@@ -29,6 +29,131 @@ description: 按本机发布记录准备包含 Codex 的 OpenAI 桌面应用，�
 
 ## 配置与验收
 
-用 `connection_files` 获取配置草稿和凭据助手。保留其他 TOML 设置，将顶层 `model` 设为绑定的模型，`model_provider` 设为 `token_matrix`。在 `model_providers.token_matrix` 中设置 `name = "Token Matrix"`、`base_url = "https://token-matrix.com/v1"`、`wire_api = "responses"`。在此 provider 的 `auth` 中将 `command` 设为工具返回的 helper 绝对路径，`args` 设为 `["--client-credential", "codex"]`。清除此 provider 内旧的 `env_key`、`experimental_bearer_token`、`requires_openai_auth`、`http_headers`、`env_http_headers` 和 `aws`。凭据由助手从系统密钥库读取。
+调用 `connection_files` 取得本次绑定模型的 TOML 草稿。顶层选择 `model_provider = "OpenAI"`，`model` 和 `review_model` 使用本次模型，设置 `web_search = "live"`、`disable_response_storage = true`、`network_access = "enabled"`。Windows 另设 `windows_wsl_setup_acknowledged = true`。
+
+在 `[model_providers.OpenAI]` 使用 `name = "OpenAI"`、以 `/v1` 结尾的 `base_url`、以 `/v1/models` 结尾的 `model_catalog_url`、`wire_api = "responses"`、`requires_openai_auth = false`。保留 `experimental_bearer_token = "<YOUR_API_KEY>"` 占位符和 `http_headers = { "x-openai-actor-authorization" = "local-image-extension" }`。在 `[features]` 启用 `api_key_model_discovery`、`image_generation` 和 `goals`。
+
+使用工具返回的草稿即可。验收工具把本次 Key 填入用户级 `config.toml`，合并已有字段，并维护重复配置的恢复记录。勿读取密钥或直接写用户配置。成功后新建 Codex 会话验证，原会话仍可能关联此前的 provider。
 
 向 `verify_client` 提交上面确认的 **GUI 可执行文件绝对路径**。宿主核验桌面包的发布身份，通过同一包内的 Codex 运行时发起真实请求；收到 `ready` 后结束任务。连接或模型不兼容时按工具诊断修复、复验，保留现有用户配置。
+
+## 发布清单
+
+```json
+{
+  "schemaVersion": 2,
+  "name": "setup-codex",
+  "version": "3.0.0",
+  "platform": "codex",
+  "displayName": "Codex Desktop",
+  "steps": [
+    "detect",
+    "download",
+    "install",
+    "configure",
+    "verify"
+  ],
+  "targets": [
+    {
+      "os": "windows",
+      "arch": "x64",
+      "kind": "desktop",
+      "product": "codex-desktop",
+      "version": "26.1123.13983",
+      "adapter": "codex-desktop-responses",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "responses"
+      },
+      "lifecycle": {
+        "minimum": "26.1123.13983",
+        "maximum": "26.1123.13983",
+        "channels": [
+          "msstore"
+        ],
+        "desktop": {
+          "package": "9PLM9XGG6VKS",
+          "publisher": "CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B",
+          "application": "OpenAI.Codex_2p2nqsd0c76g0",
+          "executable": "ChatGPT.exe"
+        }
+      }
+    },
+    {
+      "os": "windows",
+      "arch": "arm64",
+      "kind": "desktop",
+      "product": "codex-desktop",
+      "version": "26.1123.13983",
+      "adapter": "codex-desktop-responses",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "responses"
+      },
+      "lifecycle": {
+        "minimum": "26.1123.13983",
+        "maximum": "26.1123.13983",
+        "channels": [
+          "msstore"
+        ],
+        "desktop": {
+          "package": "9PLM9XGG6VKS",
+          "publisher": "CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B",
+          "application": "OpenAI.Codex_2p2nqsd0c76g0",
+          "executable": "ChatGPT.exe"
+        }
+      }
+    },
+    {
+      "os": "macos",
+      "arch": "x64",
+      "kind": "desktop",
+      "product": "codex-desktop",
+      "version": "26.1123.101703",
+      "adapter": "codex-desktop-responses",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "responses"
+      },
+      "lifecycle": {
+        "minimum": "26.1123.101703",
+        "maximum": "26.1123.101703",
+        "channels": [
+          "homebrew"
+        ],
+        "desktop": {
+          "package": "chatgpt",
+          "publisher": "2DC432GLL2",
+          "application": "com.openai.codex",
+          "executable": "ChatGPT"
+        }
+      }
+    },
+    {
+      "os": "macos",
+      "arch": "arm64",
+      "kind": "desktop",
+      "product": "codex-desktop",
+      "version": "26.1123.101703",
+      "adapter": "codex-desktop-responses",
+      "connection": {
+        "baseUrl": "https://token-matrix.com",
+        "protocol": "responses"
+      },
+      "lifecycle": {
+        "minimum": "26.1123.101703",
+        "maximum": "26.1123.101703",
+        "channels": [
+          "homebrew"
+        ],
+        "desktop": {
+          "package": "chatgpt",
+          "publisher": "2DC432GLL2",
+          "application": "com.openai.codex",
+          "executable": "ChatGPT"
+        }
+      }
+    }
+  ]
+}
+```

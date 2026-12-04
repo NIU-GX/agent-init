@@ -50,9 +50,8 @@ jobs:
           LIVE: ${{ inputs.live && '1' || '0' }}
         run: |
           import json, os, sys
-          from pathlib import Path
           sys.path.insert(0, "tests/desktop")
-          from agents import AGENTS
+          from agents import AGENTS, skill_manifest
           targets = [
               ("windows-2022", "x86_64-pc-windows-msvc", "nsis", "exe", True),
               ("windows-2022", "aarch64-pc-windows-msvc", "nsis", "exe", False),
@@ -76,11 +75,11 @@ jobs:
                       kind = "desktop" if agent == "codex" else "cli"
                       skill, product = {"codex": ("codex", "codex-desktop"), "claude": ("claude", "claude-code"),
                                         "antigravity": ("gemini", "antigravity-cli")}[agent]
-                      manifest = json.loads(Path(f"skills/setup-{skill}/manifest.json").read_text(encoding="utf-8"))
+                      manifest = skill_manifest(skill)
                       if not any((t["os"], t["arch"], t["kind"], t["product"]) == (system, arch, kind, product) for t in manifest["targets"]):
                           raise SystemExit(f"缺少验收目标：{agent} {system} {arch} {kind}")
                       host = "windows-2025" if agent == "codex" and system == "windows" else runner
-                      name = {"codex": "Codex Desktop", "claude": "Claude Code CLI"}.get(agent, tool)
+                      name = {"codex": ("Codex" if os.environ["LIVE"] == "1" else "Codex Desktop"), "claude": "Claude Code CLI"}.get(agent, tool)
                       cases.append(dict(agent=agent, name=name, runner=host, target=target))
               if release:
                   rows.append(dict(base, flavor="release"))

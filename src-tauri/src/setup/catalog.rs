@@ -4,7 +4,7 @@ use std::collections::HashSet;
 pub(super) mod local;
 mod published;
 mod remote;
-pub(super) use remote::{endpoint, read_skill};
+pub(super) use remote::{endpoint, read_skill, select as select_remote};
 
 pub const MAX_RESPONSE: usize = 1024 * 1024;
 
@@ -37,7 +37,7 @@ impl Client {
     }
 }
 
-// 同一家族的本地备用 Skill 按此顺序尝试。远程清单按发布者的目标顺序匹配。
+// 同一家族的本地 Skill 按此顺序尝试。远程清单按发布者的目标顺序匹配。
 pub(super) const CLIENTS: &[Client] = &[
     Client {
         id: "codex",
@@ -94,7 +94,8 @@ pub struct Target {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Lifecycle {
     pub minimum: String,
-    pub maximum: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum: Option<String>,
     pub channels: Vec<String>,
     #[serde(default)]
     pub desktop: Option<DesktopIdentity>,
@@ -145,18 +146,23 @@ impl Target {
             .all(Artifact::usable)
     }
 
-    pub fn bounds(&self) -> Result<(semver::Version, semver::Version), &'static str> {
+    pub fn bounds(&self) -> Result<(semver::Version, Option<semver::Version>), &'static str> {
         let parse = |s: &str| semver::Version::parse(s).map_err(|_| "invalidManifest");
         let target = parse(&self.version)?;
+        let open_ended = self.kind == "cli"
+            && matches!(self.product.as_str(), "claude-code" | "antigravity-cli");
         let Some(policy) = &self.lifecycle else {
-            return Ok((target.clone(), target));
+            return Ok((target.clone(), (!open_ended).then_some(target)));
         };
         let min = parse(&policy.minimum)?;
-        let max = parse(&policy.maximum)?;
+        let max = policy.maximum.as_deref().map(parse).transpose()?;
+        if !open_ended && max.is_none() {
+            return Err("invalidManifest");
+        }
         let mut channels = HashSet::new();
         let desktop = self.kind == "desktop";
         if target < min
-            || target > max
+            || max.as_ref().is_some_and(|upper| &target > upper)
             || policy.channels.is_empty()
             || desktop && policy.channels.len() != 1
             || desktop != policy.desktop.is_some()
@@ -207,7 +213,7 @@ impl Target {
                 return Err("invalidManifest");
             }
         }
-        Ok((min, max))
+        Ok((min, if open_ended { None } else { max }))
     }
 }
 
@@ -370,10 +376,35 @@ impl Bundle {
         product: &str,
         kind: &str,
     ) -> super::Result<ResolvedSkill> {
-        let (record, target) = self.match_target(platform, product, kind)?;
+        let (record, mut target) = self.match_target(platform, product, kind)?;
         let mut selected = record.clone();
         selected["product"] = serde_json::json!(target.product);
         // Pi 用 name 建立任务目录。目录名和凭据条目都绑定宿主已识别的工具。
+        if target.kind == "cli"
+            && matches!(target.product.as_str(), "claude-code" | "antigravity-cli")
+        {
+            // 老网关发布的步骤会等待已移除的 helperCommand。制品仍取本次发布记录。
+            if target.product == "claude-code"
+                && self.instructions.contains("apiKeyHelper")
+                && self.instructions.contains("helperCommand")
+            {
+                let mut lines: Vec<_> = self
+                    .instructions
+                    .lines()
+                    .filter(|line| {
+                        !line.contains("apiKeyHelper") && !line.contains("helperCommand")
+                    })
+                    .collect();
+                lines.push("调用 connection_files 获取含 ANTHROPIC_AUTH_TOKEN 占位符的 settings.json 草稿，用 verify_client 提交入口和实际版本并验证连接。");
+                self.instructions = lines.join("\n");
+            }
+            if let Some(policy) = target.lifecycle.as_mut() {
+                policy.maximum = None;
+            }
+            if let Some(policy) = selected["lifecycle"].as_object_mut() {
+                policy.remove("maximum");
+            }
+        }
         self.manifest["targets"] = serde_json::json!([selected]);
         self.manifest["name"] = serde_json::json!(format!("setup-{platform}"));
         self.manifest["platform"] = serde_json::json!(platform);
