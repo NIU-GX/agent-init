@@ -1,5 +1,5 @@
 import { createHash, createPrivateKey, sign } from 'node:crypto';
-import { lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { lstat, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -63,15 +63,17 @@ export function validateManifest(manifest, directory) {
   for (const target of manifest.targets) {
     fields(target, ['os', 'arch', 'kind', 'product', 'version', 'adapter', 'connection'], ['artifact', 'runtimes', 'lifecycle']);
     requireValue(['windows', 'macos', 'linux'].includes(target.os) && ['x64', 'arm64'].includes(target.arch), '不支持的系统或架构');
-    const pair = target.os + '/' + target.arch;
-    requireValue(!seen.has(pair), '同一系统与架构重复绑定 ' + pair);
-    seen.add(pair);
+    const binding = [target.os, target.arch, target.product, target.kind].join('/');
+    requireValue(!seen.has(binding), '重复的产品安装目标 ' + binding);
+    seen.add(binding);
     requireValue(['cli', 'desktop'].includes(target.kind) && matches(target.product, id), '目标产品或形态无效');
     requireValue(matches(target.version, /^[0-9][a-zA-Z0-9._+-]*$/), '必须指定产品版本');
-    requireValue(matches(target.adapter, id) && target.adapter.startsWith(manifest.platform + '-' + target.kind + '-'), '适配器必须属于目标平台和形态');
+    const client = manifest.platform === 'gemini' && target.product === 'antigravity-cli' ? 'antigravity' : manifest.platform;
+    requireValue(matches(target.adapter, id) && target.adapter.startsWith(client + '-' + target.kind + '-'), '适配器必须属于目标客户端和形态');
     if (target.lifecycle !== undefined) {
       const { minimum, maximum, channels, desktop } = target.lifecycle;
-      fields(target.lifecycle, ['minimum', 'maximum', 'channels'], ['desktop']);
+      const openEnded = target.kind === 'cli' && ['claude-code', 'antigravity-cli'].includes(target.product);
+      fields(target.lifecycle, openEnded ? ['minimum', 'channels'] : ['minimum', 'maximum', 'channels'], openEnded ? ['maximum', 'desktop'] : ['desktop']);
       const parts = value => value.split('.').map(BigInt);
       const less = (a, b) => {
         const right = parts(b);
@@ -79,8 +81,8 @@ export function validateManifest(manifest, directory) {
         const i = left.findIndex((n, i) => n !== right[i]);
         return i >= 0 && left[i] < right[i];
       };
-      requireValue([minimum, maximum, target.version].every(v => matches(v, version)) &&
-        !less(target.version, minimum) && !less(maximum, target.version), '发布版本须位于兼容范围内');
+      requireValue([minimum, target.version].every(v => matches(v, version)) &&
+        !less(target.version, minimum) && (maximum === undefined || (matches(maximum, version) && !less(maximum, target.version))), '发布版本须位于兼容范围内');
       const allowed = target.kind === 'desktop' ? { windows: ['winget', 'msstore'], macos: ['homebrew'], linux: ['flatpak'] }[target.os]
         : ['managed', 'npm', ...(target.product === 'claude-code' ? ['native'] : [])];
       requireValue(Array.isArray(channels) && channels.length && new Set(channels).size === channels.length &&
@@ -117,18 +119,23 @@ export function validateManifest(manifest, directory) {
   }
 }
 
+export function parseSkill(markdown) {
+  const parts = markdown.replaceAll('\r\n', '\n').split('\n## 发布清单\n');
+  const block = parts.length === 2 && /^```json\n([\s\S]+)\n```$/.exec(parts[1].trim());
+  requireValue(block && parts[0].trim(), 'Skill 需要安装说明和一个 JSON 发布清单');
+  return { manifest: JSON.parse(block[1]), instructions: parts[0].trimEnd() };
+}
+
 export async function readBundles(root = sourceRoot) {
   const bundles = [];
-  for (const directory of (await readdir(root)).sort()) {
-    if (!directory.startsWith('setup-')) continue;
+  // 浏览器预览从本地 Skill 目录打包安装说明和清单。
+  for (const directory of ['setup-claude', 'setup-codex', 'setup-gemini']) {
     const folder = join(root, directory);
     requireValue((await lstat(folder)).isDirectory(), 'Skill 目录不能是链接');
-    for (const file of ['manifest.json', 'SKILL.md']) {
-      requireValue((await lstat(join(folder, file))).isFile(), '只接受普通文件 ' + file);
-    }
-    const manifest = JSON.parse(await readFile(join(folder, 'manifest.json'), 'utf8'));
+    const file = join(folder, 'SKILL.md');
+    requireValue((await lstat(file)).isFile(), '只接受普通文件 ' + file);
+    const { manifest, instructions } = parseSkill(await readFile(file, 'utf8'));
     validateManifest(manifest, directory);
-    const instructions = (await readFile(join(folder, 'SKILL.md'), 'utf8')).replaceAll('\r\n', '\n');
     const frontmatter = /^---\n([\s\S]+?)\n---\n([\s\S]+)$/.exec(instructions);
     requireValue(frontmatter && frontmatter[1].split('\n').includes('name: ' + directory) &&
       /^description: \S.+$/m.test(frontmatter[1]) && frontmatter[2].trim(), '无效的 Skill 入口 ' + directory);
@@ -154,37 +161,9 @@ export function createSkillIndex(bundles, { revision, minHostVersion, privateKey
   const entries = bundles.map(({ manifest, sha256 }) => ({
     name: manifest.name, platform: manifest.platform, displayName: manifest.displayName,
     version: manifest.version, sha256, path: 'packages/' + sha256 + '.json',
-    targets: manifest.targets.map(({ os, arch }) => ({ os, arch })),
+    targets: manifest.targets.filter((t, i, all) => all.findIndex(other => other.os === t.os && other.arch === t.arch) === i)
+      .map(({ os, arch }) => ({ os, arch })),
   }));
   const payload = Buffer.from(JSON.stringify({ schemaVersion: 1, revision, minHostVersion, skills: entries }));
   return { payload: payload.toString('base64'), signature: sign(null, payload, key).toString('base64') };
-}
-
-export async function packageSkills(bundles, { output, ...options }) {
-  const envelope = createSkillIndex(bundles, options);
-  await mkdir(output); // 全新暂存目录；索引最后写入。
-  await mkdir(join(output, 'packages'));
-  for (const bundle of bundles) {
-    await writeFile(join(output, 'packages', bundle.sha256 + '.json'), bundle.bytes, { flag: 'wx' });
-  }
-  await writeFile(join(output, 'index.json'), JSON.stringify(envelope) + '\n', { flag: 'wx' });
-}
-
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  try {
-    const [command, ...args] = process.argv.slice(2);
-    const bundles = await readBundles();
-    if (command === 'check' && !args.length) {
-      for (const { manifest } of bundles) console.log(manifest.name, manifest.version, '发布目标数', manifest.targets.length);
-    } else if (command === 'build' && args.length === 4) {
-      const [output, revision, minHostVersion, keyFile] = args;
-      await packageSkills(bundles, { output, revision: Number(revision), minHostVersion, privateKey: await readFile(keyFile) });
-      console.log('已生成本地发布目录', output);
-    } else {
-      throw new Error('用法: node scripts/package-skills.mjs check | build <新输出目录> <修订号> <最低宿主版本> <私钥文件>');
-    }
-  } catch (error) {
-    console.error(error.message);
-    process.exitCode = 1;
-  }
 }

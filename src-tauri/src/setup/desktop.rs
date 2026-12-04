@@ -192,7 +192,7 @@ pub async fn find(search: &Search, target: &Target) -> Result<Option<Client>> {
                     let mut sign = Command::new("/usr/bin/codesign");
                     sign.args(["--verify", "--strict", "-R"])
                         .arg(format!(
-                            "anchor apple generic and certificate leaf[subject.OU] = \"{}\"",
+                            "=anchor apple generic and certificate leaf[subject.OU] = \"{}\"",
                             id.publisher
                         ))
                         .arg(&bundle);
@@ -385,7 +385,9 @@ pub async fn change(search: &Search, target: &Target, installed: Option<&Client>
         if let Some(c) = latest {
             let version = semver::Version::parse(&c.version).map_err(|_| "discoveryFailed")?;
             let (min, max) = target.bounds()?;
-            if version >= min && version <= max && installed.is_none_or(|old| old.same_instance(&c))
+            if version >= min
+                && max.is_none_or(|upper| version <= upper)
+                && installed.is_none_or(|old| old.same_instance(&c))
             {
                 return Ok(());
             }

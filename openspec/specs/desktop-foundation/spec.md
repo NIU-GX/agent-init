@@ -25,13 +25,13 @@
 - **THEN** 为当前平台构建桌面应用及安装包
 
 ### Requirement: Specification-driven development
-项目 SHALL 使用 OpenSpec 记录需求、设计、实施任务和变更归档，业务功能范围明确后再实施。
+项目 SHALL 仅在用户明确要求使用 spec（OpenSpec）时启用该流程。业务功能范围明确后再实施。
 
 #### Scenario: Plan a feature
-- **WHEN** 开始新功能或架构变更
+- **WHEN** 用户明确要求使用 OpenSpec 管理新功能或架构变更
 - **THEN** 在 `openspec/changes/` 中记录 proposal、design、specs 和 tasks
 
 #### Scenario: Complete a feature
-- **WHEN** 变更完成且验证通过
+- **WHEN** 使用 OpenSpec 管理的变更完成且验证通过
 - **THEN** 将变更规格同步到 `openspec/specs/` 并归档变更
 

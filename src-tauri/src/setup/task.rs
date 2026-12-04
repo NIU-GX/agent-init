@@ -1,4 +1,4 @@
-use super::{Diagnostics, Result, catalog::Target, launch::VerifiedEntry, pi};
+use super::{Diagnostics, catalog::Target, pi};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     id: String,
+    started_at: u64,
     status: &'static str,
     pub phase: &'static str,
     preparation: Option<&'static str>,
@@ -30,7 +31,6 @@ pub struct Job {
     pub platform: String,
     pub target: Target,
     pub root: PathBuf,
-    entry: Mutex<Option<VerifiedEntry>>,
     pub workspace: tempfile::TempDir,
     pub model: String,
     pub binary: PathBuf,
@@ -63,6 +63,7 @@ impl Job {
         Arc::new(Self {
             state: Mutex::new(Snapshot {
                 id: id.clone(),
+                started_at: 0,
                 status: "running",
                 phase: "detect",
                 preparation: None,
@@ -77,7 +78,6 @@ impl Job {
             platform,
             target,
             root,
-            entry: Default::default(),
             workspace,
             model,
             binary,
@@ -100,6 +100,10 @@ impl Job {
         {
             let mut state = self.state.lock().unwrap();
             state.status = "running";
+            state.started_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
             state.phase = "detect";
             state.preparation = None;
             state.needs_artifacts = None;
@@ -133,11 +137,6 @@ impl Job {
         if state.status != "running" {
             return;
         }
-        self.log.write(
-            "WARN",
-            "skill.result",
-            format_args!("步骤={}，原因={code}", state.phase),
-        );
         state.status = "failed";
         state.can_retry = code != "probeAuth";
         state.message = match code {
@@ -146,6 +145,9 @@ impl Job {
             }
             "configConflict" => "客户端配置已被修改或被环境变量覆盖，请检查当前连接设置后重试。",
             "profileWrite" => "无法读取或合并客户端的用户配置，请检查格式和写入权限。",
+            "recordStorage" => {
+                "连接已验证，但安装记录保存失败，请检查应用数据目录的写入权限后重试。"
+            }
             "geminiNativeOnly" => {
                 "普通 Gemini 入口目前仅支持原生协议。请使用允许 Gemini 原生接口的 Key。"
             }
@@ -184,6 +186,7 @@ impl Job {
             "probeAuth" => "网关拒绝了这把 Key，请更换有效的 Token Matrix Key。",
             "probePermission" => "这把 Key 缺少客户端调用权限，请检查平台授权。",
             "probeQuota" => "这把 Key 的可用额度不足，请补充额度后重试。",
+            "rateLimited" => "模型服务暂时限制了请求频率，请稍后重试。",
             "probeModel" => "网关暂时无法提供已尝试的模型，请稍后重试。",
             "probeTransient" => "模型服务暂时无法连接，请稍后重试。",
             "probeRequest" => "安装助手已尝试其他配置，网关仍未接受连接。",
@@ -193,7 +196,12 @@ impl Job {
             }
             "skillStep" | "skillIncomplete" => "安装助手未完成当前平台的安装步骤，请重试。",
             _ => "当前安装步骤未完成，请重试。",
-        }
+        };
+        self.log.write(
+            "WARN",
+            "skill.result",
+            format_args!("步骤={}，原因={}", state.phase, state.message),
+        );
     }
     pub async fn cancellation(&self) {
         let _ = self.cancel_signal.subscribe().wait_for(|v| *v).await;
@@ -271,21 +279,12 @@ impl Job {
             };
         }
     }
-    pub fn ready(&self, entry: VerifiedEntry) {
-        *self.entry.lock().unwrap() = Some(entry);
+    pub fn ready(&self) {
         let mut s = self.state.lock().unwrap();
         s.status = "ready";
         s.phase = "verify";
         s.installed = true;
         s.message = "客户端已安装并通过连接验证。";
-    }
-
-    pub async fn launch(&self, directory: Option<&std::path::Path>) -> Result<()> {
-        let entry = self.entry.lock().unwrap().clone().ok_or("launch")?;
-        entry
-            .check_connection(&self.binary, self.workspace.path())
-            .await?;
-        entry.open(directory, self.workspace.path())
     }
 }
 

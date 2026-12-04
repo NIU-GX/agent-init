@@ -6,6 +6,11 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      live:
+        description: 使用真实 Token Matrix Key 验收三个客户端（消耗线上额度）
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -14,6 +19,9 @@ jobs:
   verify:
     name: 构建与测试
     runs-on: windows-2022
+    outputs:
+      packages: ${{ steps.packages.outputs.matrix }}
+      cases: ${{ steps.packages.outputs.cases }}
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
@@ -22,6 +30,12 @@ jobs:
         with:
           node-version: '22.x'
           cache: npm
+      - name: 核对发布标签与桌面版本
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          version=$(node --print "require('./src-tauri/tauri.conf.json').version")
+          [[ "$GITHUB_REF_NAME" == "v$version" ]] || { echo "发布标签必须匹配桌面版本 v$version"; exit 1; }
       - run: npm ci
       - run: npm run build
       - run: npm test
@@ -29,20 +43,57 @@ jobs:
       - run: rustup default stable
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
 
+      - name: 选择本次需要的安装包
+        id: packages
+        shell: python
+        env:
+          LIVE: ${{ inputs.live && '1' || '0' }}
+        run: |
+          import json, os, sys
+          sys.path.insert(0, "tests/desktop")
+          from agents import AGENTS, skill_manifest
+          targets = [
+              ("windows-2022", "x86_64-pc-windows-msvc", "nsis", "exe", True),
+              ("windows-2022", "aarch64-pc-windows-msvc", "nsis", "exe", False),
+              ("macos-15", "aarch64-apple-darwin", "dmg", "dmg", True),
+              ("macos-15", "x86_64-apple-darwin", "dmg", "dmg", False),
+              ("ubuntu-24.04", "x86_64-unknown-linux-gnu", "deb", "deb", True),
+              ("ubuntu-24.04-arm", "aarch64-unknown-linux-gnu", "deb", "deb", False),
+          ]
+          release = (os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" and os.environ["LIVE"] == "0") or os.environ["GITHUB_REF"].startswith("refs/tags/v")
+          rows = []
+          cases = []
+          systems = {"windows-2022": ("windows", "x64"), "macos-15": ("macos", "arm64"), "ubuntu-24.04": ("linux", "x64")}
+          for runner, target, bundle, ext, native in targets:
+              base = dict(runner=runner, target=target, bundle=bundle, ext=ext)
+              if native:
+                  rows.append(dict(base, flavor="test"))
+                  system, arch = systems[runner]
+                  for agent, (tool, _, _) in AGENTS.items():
+                      if agent == "codex" and system == "linux":
+                          continue
+                      kind = "desktop" if agent == "codex" else "cli"
+                      skill, product = {"codex": ("codex", "codex-desktop"), "claude": ("claude", "claude-code"),
+                                        "antigravity": ("gemini", "antigravity-cli")}[agent]
+                      manifest = skill_manifest(skill)
+                      if not any((t["os"], t["arch"], t["kind"], t["product"]) == (system, arch, kind, product) for t in manifest["targets"]):
+                          raise SystemExit(f"缺少验收目标：{agent} {system} {arch} {kind}")
+                      host = "windows-2025" if agent == "codex" and system == "windows" else runner
+                      name = {"codex": ("Codex" if os.environ["LIVE"] == "1" else "Codex Desktop"), "claude": "Claude Code CLI"}.get(agent, tool)
+                      cases.append(dict(agent=agent, name=name, runner=host, target=target))
+              if release:
+                  rows.append(dict(base, flavor="release"))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print("matrix=" + json.dumps(rows), file=output)
+              print("cases=" + json.dumps(cases), file=output)
+
   package:
-    name: 打包 ${{ matrix.target }}
+    name: 打包 ${{ matrix.flavor }} ${{ matrix.target }}
     needs: verify
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { runner: windows-2022, target: x86_64-pc-windows-msvc, bundle: nsis, ext: exe }
-          - { runner: windows-2022, target: aarch64-pc-windows-msvc, bundle: nsis, ext: exe }
-          - { runner: macos-15, target: aarch64-apple-darwin, bundle: dmg, ext: dmg }
-          - { runner: macos-15, target: x86_64-apple-darwin, bundle: dmg, ext: dmg }
-          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu, bundle: deb, ext: deb }
-          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, bundle: deb, ext: deb }
+        include: ${{ fromJSON(needs.verify.outputs.packages) }}
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -50,11 +101,6 @@ jobs:
         with:
           node-version: '22.x'
           cache: npm
-      - name: 配置发布版 Skill 来源
-        env:
-          SKILL_INDEX_URL: ${{ vars.SKILL_INDEX_URL }}
-          SKILL_PUBLIC_KEY_PEM: ${{ vars.SKILL_PUBLIC_KEY_PEM }}
-        run: node .github/scripts/configure-bundle.mjs
       - name: 安装 Linux 构建依赖
         if: runner.os == 'Linux'
         run: |
@@ -66,17 +112,133 @@ jobs:
       - name: 构建安装包和目标架构的 Pi
         env:
           TAURI_ENV_ARCH: ${{ startsWith(matrix.target, 'aarch64-') && 'aarch64' || 'x86_64' }}
-        run: npm run tauri -- build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} -- --locked
+          TEST_FEATURE: ${{ matrix.flavor == 'test' && '--features=desktop-e2e' || '' }}
+        shell: bash
+        run: npm run tauri -- build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} $TEST_FEATURE -- --locked
       - uses: actions/upload-artifact@v4
         with:
-          name: installer-${{ matrix.target }}
+          name: ${{ matrix.flavor == 'test' && 'test-installer' || 'installer' }}-${{ matrix.target }}
           path: src-tauri/target/${{ matrix.target }}/release/bundle/${{ matrix.bundle }}/*.${{ matrix.ext }}
           if-no-files-found: error
           compression-level: 0
 
+  installed:
+    name: ${{ inputs.live && '真实 Key 线上验收' || '本地网关回归' }} ${{ matrix.name }} / ${{ matrix.runner }}
+    needs: [verify, package]
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ inputs.live && 2 || 8 }}
+      matrix:
+        include: ${{ fromJSON(needs.verify.outputs.cases) }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: test-installer-${{ matrix.target }}
+          path: installer
+      - uses: actions/setup-python@v5
+        if: runner.os != 'Linux'
+        with:
+          python-version: '3.12'
+      - name: 准备 Microsoft Store 安装渠道
+        if: runner.os == 'Windows' && matrix.agent == 'codex'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command winget.exe -ErrorAction SilentlyContinue)) {
+            Install-Module Microsoft.WinGet.Client -Scope CurrentUser -Repository PSGallery -Force
+            Repair-WinGetPackageManager -AllUsers
+          }
+          winget.exe --version
+      - name: 安装 Windows 应用和测试依赖
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m pip install trustme==1.2.1 certifi pillow
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $installer = @(Get-ChildItem installer -Filter '*.exe' -File)
+          if ($installer.Count -ne 1) { throw '需要唯一的 NSIS 安装包' }
+          $dest = Join-Path $env:RUNNER_TEMP 'token-matrix-installed'
+          $p = Start-Process -FilePath $installer[0].FullName -ArgumentList "/S /D=$dest" -Wait -PassThru
+          if ($p.ExitCode) { throw "NSIS 退出码 $($p.ExitCode)" }
+          $exe = (Get-Item -LiteralPath (Join-Path $dest 'agent-init.exe')).FullName
+          "DESKTOP_EXECUTABLE=$exe" >> $env:GITHUB_ENV
+      - name: 安装 macOS 应用和测试依赖
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          python -m pip install trustme==1.2.1 certifi
+          if [[ "${{ matrix.agent }}" == codex ]]; then
+            python -m pip install pyobjc-framework-Quartz
+            brew update
+          fi
+          images=(installer/*.dmg)
+          test "${#images[@]}" = 1
+          mount="$RUNNER_TEMP/dmg"
+          mkdir "$mount"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "${images[0]}"
+          app="/Applications/Token Matrix.app"
+          ditto "$mount/Token Matrix.app" "$app"
+          hdiutil detach "$mount"
+          exe=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Contents/Info.plist")
+          echo "DESKTOP_EXECUTABLE=$app/Contents/MacOS/$exe" >> "$GITHUB_ENV"
+      - name: 安装 Linux 应用、虚拟显示器和密钥库
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ./installer/*.deb xvfb xauth imagemagick gnome-keyring dbus-x11 python3-trustme python3-certifi
+          exe=$(command -v agent-init)
+          echo "DESKTOP_EXECUTABLE=$exe" >> "$GITHUB_ENV"
+      - name: 配置 Windows 回环测试网关
+        if: runner.os == 'Windows' && !inputs.live
+        shell: pwsh
+        run: Add-Content -LiteralPath "$env:SystemRoot\System32\drivers\etc\hosts" -Value "`n127.0.0.1 token-matrix.com" -Encoding ascii
+      - name: 配置 Unix 回环测试网关
+        if: runner.os != 'Windows' && !inputs.live
+        shell: bash
+        run: |
+          echo '127.0.0.1 token-matrix.com' | sudo tee -a /etc/hosts
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            brew install socat
+            sudo "$(command -v socat)" TCP4-LISTEN:443,bind=127.0.0.1,reuseaddr,fork TCP4:127.0.0.1:8443 </dev/null >"$RUNNER_TEMP/socat.log" 2>&1 &
+          else
+            sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443
+          fi
+      - name: 操作已安装的桌面应用并验收客户端
+        shell: bash
+        env:
+          AGENT: ${{ matrix.agent }}
+          DESKTOP_TEST_MODE: ${{ inputs.live && 'live' || 'fixture' }}
+          TOKEN_MATRIX_E2E_KEY: ${{ github.event_name == 'workflow_dispatch' && inputs.live && secrets.TOKEN_MATRIX_E2E_KEY || '' }}
+          DESKTOP_RUNNER_TYPE: ${{ runner.environment }}
+          PYTHONUTF8: '1'
+          PYTHONUNBUFFERED: '1'
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            xvfb-run -a dbus-run-session -- bash -eu -c '
+              dbus-update-activation-environment DISPLAY XAUTHORITY
+              printf "%s" fixture | gnome-keyring-daemon --unlock --components=secrets
+              gnome-keyring-daemon --start --components=secrets
+              /usr/bin/python3 tests/desktop/installed.py "$AGENT"
+            '
+          else
+            python tests/desktop/installed.py "$AGENT"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: failure() && !inputs.live
+        with:
+          name: desktop-diagnostics-${{ matrix.target }}-${{ matrix.agent }}
+          path: desktop-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 7
+
   release:
     name: 发布安装包
-    needs: package
+    needs: [package, installed]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:

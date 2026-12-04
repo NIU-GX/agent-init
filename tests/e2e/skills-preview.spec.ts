@@ -7,7 +7,7 @@ let origin: string;
 
 test.beforeAll(async () => {
   server = spawn(process.execPath, ["scripts/preview-skills.mjs"], {
-    env: { ...process.env, SKILL_PREVIEW_PORT: "0", SKILL_INDEX_URL: "" },
+    env: { ...process.env, SKILL_PREVIEW_PORT: "0" },
     stdio: ["ignore", "pipe", "inherit"], windowsHide: true,
   });
   const [output] = await once(server.stdout!, "data");

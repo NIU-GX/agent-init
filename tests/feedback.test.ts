@@ -1,0 +1,63 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { once } from "node:events";
+import { test } from "node:test";
+import { feedbackServer, verifyKey } from "../server/feedback.mjs";
+
+test("接收端使用同域模型列表鉴权，拒绝重定向及异常成功页", async () => {
+  for (const [status, body, result] of [[200, '{"data":[]}', 200], [200, "<html/>", 503], [403, "", 403], [302, "", 503]] as const) {
+    const verified = await verifyKey("Bearer fixture", async (url: string, init: RequestInit) => {
+      assert.equal(url, "https://token-matrix.com/v1/models");
+      assert.equal(new Headers(init.headers).get("authorization"), "Bearer fixture");
+      assert.equal(init.redirect, "error");
+      return new Response(body, { status });
+    });
+    assert.equal(verified, result);
+  }
+});
+
+test("反馈使用 Bearer 鉴权，只有已保存的脱敏报告返回编号", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "feedback-test-"));
+  const key = "fixture-credential";
+  const server = feedbackServer(dir, async (auth: string) => auth === "Bearer " + key ? 200 : 401);
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const url = "http://127.0.0.1:" + server.address().port + "/v1/feedback";
+    const report = {
+      schemaVersion: 1, appVersion: "0.1.4", host: { os: "windows", arch: "x86_64" },
+      platform: null, stage: "catalog", task: null, piModel: null, clientModel: null, elapsedSeconds: null,
+      categories: ["密钥与权限", "客户端连接"], description: "界面提示错误 " + key, logs: "[startup] 启动安装助手",
+    };
+    const post = (credential: string, body: object) => fetch(url, {
+      method: "POST", headers: { Authorization: "Bearer " + credential, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    assert.equal((await post("wrong", report)).status, 401);
+    assert.equal((await post(key, { ...report, stage: "other" })).status, 400);
+    assert.equal((await post(key, { ...report, family: 42 })).status, 400);
+    assert.equal((await post(key, { ...report, family: "f".repeat(65) })).status, 400);
+    assert.equal((await post(key, { ...report, logs: "x".repeat(256 * 1024) })).status, 413);
+    assert.deepEqual(await readdir(dir), []);
+    const response = await post(key, report);
+    assert.equal(response.status, 201);
+    const { id } = await response.json();
+    assert.match(id, /^[a-f0-9-]{36}$/);
+    const saved = await readFile(join(dir, id + ".json"), "utf8");
+    assert.ok(!saved.includes(key));
+    assert.deepEqual(JSON.parse(saved).categories, report.categories);
+    assert.equal(JSON.parse(saved).logs, report.logs);
+    assert.equal(JSON.parse(saved).keyFingerprint.length, 16);
+    assert.equal(JSON.parse(saved).family, null);
+    const qualified = await post(key, { ...report, platform: "codex", family: "gpt" });
+    assert.equal(qualified.status, 201);
+    const stored = JSON.parse(await readFile(join(dir, (await qualified.json()).id + ".json"), "utf8"));
+    assert.equal(stored.platform, "codex");
+    assert.equal(stored.family, "gpt");
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});

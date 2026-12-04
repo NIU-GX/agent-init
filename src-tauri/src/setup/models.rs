@@ -1,4 +1,4 @@
-use super::{Diagnostics, Result, catalog::Target};
+use super::{Diagnostics, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{path::Path, process::Stdio, time::Duration};
@@ -9,6 +9,7 @@ use zeroize::Zeroizing;
 pub(super) struct Models {
     pub candidates: Vec<Value>,
     pub startup: Vec<StartupModel>,
+    pub group: ModelFamily,
 }
 #[derive(Deserialize)]
 pub(super) struct StartupModel {
@@ -29,13 +30,44 @@ impl Models {
     }
 }
 
+#[derive(Deserialize)]
+pub(super) struct AvailablePlatforms {
+    pub platforms: Vec<ModelFamily>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ModelFamily {
+    pub family: String,
+    pub family_name: String,
+    pub tools: Vec<String>,
+}
+
+pub(super) async fn discover(
+    binary: &Path,
+    key: &str,
+    log: &Diagnostics,
+) -> Result<AvailablePlatforms> {
+    query(binary, json!({"key":key}), log).await
+}
+
 pub(super) async fn bootstrap(
     binary: &Path,
-    platform: &str,
-    target: &Target,
+    tool: &str,
+    family: &str,
     key: &str,
     log: &Diagnostics,
 ) -> Result<Models> {
+    query(binary, json!({"tool":tool,"family":family,"key":key}), log).await
+}
+
+async fn query<T: serde::de::DeserializeOwned>(
+    binary: &Path,
+    request: Value,
+    log: &Diagnostics,
+) -> Result<T> {
+    let payload = Zeroizing::new(serde_json::to_vec(&request).map_err(|_| "protocol")?);
+    drop(request);
     let started = std::time::Instant::now();
     let workspace = tempfile::tempdir().map_err(|_| "piWorkspace")?;
     let mut command = Command::new(binary);
@@ -78,10 +110,6 @@ pub(super) async fn bootstrap(
     #[cfg(windows)]
     command.creation_flags(0x08000000);
     let mut child = command.spawn().map_err(|_| "piStart")?;
-    let payload = Zeroizing::new(
-        serde_json::to_vec(&json!({"platform":platform,"target":target,"key":key}))
-            .map_err(|_| "protocol")?,
-    );
     child
         .stdin
         .take()
@@ -113,7 +141,9 @@ pub(super) async fn bootstrap(
         return Err(match code {
             "emptyModelList" => "emptyModelList",
             "noPiModel" => "noPiModel",
+            "noClientModel" => "noClientModel",
             "invalidKey" => "invalidKey",
+            "probeQuota" => "probeQuota",
             "permission" => "permission",
             "rateLimited" => "rateLimited",
             "protocol" => "protocol",

@@ -24,7 +24,7 @@ async fn published_gemini_installs_and_verifies_in_a_fresh_directory() {
         .parent()
         .unwrap()
         .join("skills");
-    let skill = super::catalog::local::target(&sources, "gemini", &log).unwrap();
+    let skill = super::catalog::local::target(&sources, "gemini", "gemini-cli", "cli").unwrap();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
@@ -179,14 +179,17 @@ async fn official_pi_executes_skill_tool_until_verified() {
             assert!(std::env::var_os("ANTHROPIC_AUTH_TOKEN").is_none());
             assert!(!args.iter().any(|s|s=="--model"));
             let config=std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".claude/settings.json");
-            let contents=std::fs::read_to_string(config).unwrap();
+            let contents=std::fs::read_to_string(&config).unwrap();
             if contents.contains("old-model"){
+                let edited = contents.replace(r#""KEEP": "custom""#, r#""KEEP": "custom", "PLUGIN_SETTING": "added""#);
+                assert_ne!(edited, contents);
+                std::fs::write(&config, edited).unwrap();
                 eprintln!("fixture diagnostic stack");
                 eprintln!("{}",r#"{"error":{"code":400,"message":"model_not_found example-test-only"}}"#);
                 std::process::exit(1);
             }
-            assert!(contents.contains("gpt-target") && contents.contains("apiKeyHelper"));
-            assert!(contents.contains("https://token-matrix.com") && !contents.contains("example-test-only"));
+            assert!(contents.contains("gpt-target") && contents.contains("ANTHROPIC_AUTH_TOKEN"));
+            assert!(contents.contains("https://token-matrix.com") && contents.contains("example-test-only"));
             let token = args.iter().find_map(|s|s.strip_prefix("Reply with only ")).unwrap();
             println!("{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"{token}\"}}");
         }"##).unwrap();
@@ -209,12 +212,20 @@ async fn official_pi_executes_skill_tool_until_verified() {
         "connection":{"baseUrl":"https://token-matrix.com","protocol":"messages"},
         "artifact":{"urls":["https://example.invalid/client"],"redirectOrigins":[],"sha256":sha,"install":{"operation":"copyExecutable"}}
     })).unwrap();
-    let instructions = include_str!("../../../skills/setup-claude/SKILL.md");
+    let instructions = super::catalog::local::target(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../skills"),
+        "claude",
+        "claude-code",
+        "cli",
+    )
+    .unwrap()
+    .bundle
+    .instructions;
     let skill = ResolvedSkill {
         target: target.clone(),
         bundle: Bundle {
             manifest: json!({"name":"setup-claude","platform":"claude"}),
-            instructions: instructions.into(),
+            instructions: instructions.clone(),
         },
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -227,9 +238,13 @@ async fn official_pi_executes_skill_tool_until_verified() {
     let home = root.path().join("home");
     fs::create_dir_all(&home).unwrap();
     let product = home.join(format!("claude{}", std::env::consts::EXE_SUFFIX));
+    let settings = home.join(".claude/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let original = json!({"apiKeyHelper":"old-helper","env":{"KEEP":"custom","ANTHROPIC_API_KEY":"previous-test-key"}});
+    fs::write(&settings, original.to_string()).unwrap();
     assert!(!product.exists());
     fs::write(
-        ws.path().join("setup-claude/client-model.json"),
+        ws.path().join("client-model.json"),
         json!({"model":"old-model","protocol":"messages","baseUrl":"https://token-matrix.com"})
             .to_string(),
     )
@@ -242,7 +257,7 @@ async fn official_pi_executes_skill_tool_until_verified() {
         "gpt-pi".into(),
         binary,
         instructions.into(),
-        vec![json!({"candidate":1,"model":"gpt-target"})],
+        vec![json!({"candidate":1,"model":"gpt-target","family":"gpt"})],
         Arc::new(Diagnostics::new(root.path())),
     );
     let server = serve_pi_steps(&listener, &product, job.workspace.path());
@@ -254,6 +269,59 @@ async fn official_pi_executes_skill_tool_until_verified() {
     .unwrap();
     assert_eq!(job.status(), "ready");
     assert!(home.join(".claude/settings.json").is_file());
+    let runtime = job.binary.clone();
+    drop(job);
+    let record = super::installed::Installed::load(root.path(), "claude")
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.snapshot("claude")["status"], "ready");
+    assert_eq!(record.family, "gpt");
+    record.entry.validate().unwrap();
+    assert!(
+        !fs::read_to_string(root.path().join("installed-claude.json"))
+            .unwrap()
+            .contains("example-test-only")
+    );
+    super::installed::forget(root.path(), "claude").unwrap();
+    assert!(
+        super::installed::Installed::load(root.path(), "claude")
+            .unwrap()
+            .is_none()
+    );
+    let settings = home.join(".claude/settings.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    doc["theme"] = json!("dark");
+    doc["env"]["AFTER_INSTALL"] = json!("keep");
+    fs::write(&settings, doc.to_string()).unwrap();
+    for action in ["remove", "restore"] {
+        let status = tokio::process::Command::new(&runtime)
+            .env("BUN_BE_BUN", "1")
+            .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+            .arg(
+                runtime
+                    .parent()
+                    .unwrap()
+                    .with_file_name("setup")
+                    .join("remove-key.mjs"),
+            )
+            .arg(root.path())
+            .args(["claude", action])
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        if action == "remove" {
+            let removed: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+            assert!(removed["env"].get("ANTHROPIC_AUTH_TOKEN").is_none());
+            assert_eq!(removed["env"]["AFTER_INSTALL"], "keep");
+        }
+    }
+    let restored: Value = serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
+    let mut expected = original;
+    expected["theme"] = json!("dark");
+    expected["env"]["AFTER_INSTALL"] = json!("keep");
+    expected["env"]["PLUGIN_SETTING"] = json!("added");
+    assert_eq!(restored, expected);
 }
 
 async fn serve_pi_steps(
@@ -271,7 +339,6 @@ async fn serve_pi_steps(
         "verify_client",
     ];
     let mut draft = String::new();
-    let mut helper = Value::Null;
     for (i, action) in steps.iter().enumerate() {
         let (socket, _) = listener.accept().await.unwrap();
         let mut input = BufReader::new(socket);
@@ -343,19 +410,19 @@ async fn serve_pi_steps(
                     let info: Value =
                         serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
                     draft = info["drafts"][0].as_str().unwrap().into();
-                    helper = info["helperCommand"].clone();
                     assert!(std::path::Path::new(&draft).starts_with(workspace));
                 } else {
                     assert!(last.to_string().contains("probeModel"), "{last}");
-                    assert!(
-                        !product
-                            .parent()
-                            .unwrap()
-                            .join(".claude/settings.json")
-                            .exists()
-                    );
+                    let restored: Value = serde_json::from_slice(
+                        &fs::read(product.parent().unwrap().join(".claude/settings.json")).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(restored["apiKeyHelper"], "old-helper");
+                    assert_eq!(restored["env"]["ANTHROPIC_API_KEY"], "previous-test-key");
+                    assert_eq!(restored["env"]["PLUGIN_SETTING"], "added");
+                    assert!(restored["env"].get("ANTHROPIC_AUTH_TOKEN").is_none());
                 }
-                let config = json!({"model":if i == 3 {"old-model"} else {"gpt-target"},"env":{"ANTHROPIC_BASE_URL":"https://token-matrix.com"},"apiKeyHelper":helper});
+                let config = json!({"model":if i == 3 {"old-model"} else {"gpt-target"},"$schema":"https://json.schemastore.org/claude-code-settings.json","env":{"ANTHROPIC_BASE_URL":"https://token-matrix.com","ANTHROPIC_AUTH_TOKEN":"<YOUR_API_KEY>","CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC":"1"}});
                 json!({"path":draft, "content":config.to_string()})
             }
             _ if i == 4 => json!({"program":product}),
@@ -385,7 +452,7 @@ async fn live_gemini_with_saved_profile() {
     let setup =
         super::Setup::new(data.into(), exe.parent().unwrap().parent().unwrap().into()).unwrap();
     let snapshot = setup
-        .start("gemini", None)
+        .start("gemini", "gemini", Some("cli"))
         .await
         .expect("启动真实 Gemini 安装任务");
     let job = setup.job(snapshot["id"].as_str().unwrap()).await.unwrap();

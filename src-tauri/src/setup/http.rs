@@ -41,26 +41,22 @@ pub(super) fn client_builder() -> ClientBuilder {
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT);
-    if cfg!(debug_assertions) {
-        // 在真实连接器上取时间点，保留连接池、DNS、TLS 和代理的原有行为。
-        builder.connector_layer(tower::ServiceBuilder::new().map_future(|future| {
-            let observed = CONNECTION.try_with(Arc::clone).ok();
-            if let Some(conn) = &observed {
-                conn.started.get_or_init(Instant::now);
-            }
-            async move {
-                let result: std::result::Result<_, _> = future.await;
-                if result.is_ok() {
-                    if let Some(conn) = observed {
-                        conn.ready.get_or_init(Instant::now);
-                    }
+    // 在真实连接器上取时间点，保留连接池、DNS、TLS 和代理的原有行为。
+    builder.connector_layer(tower::ServiceBuilder::new().map_future(|future| {
+        let observed = CONNECTION.try_with(Arc::clone).ok();
+        if let Some(conn) = &observed {
+            conn.started.get_or_init(Instant::now);
+        }
+        async move {
+            let result: std::result::Result<_, _> = future.await;
+            if result.is_ok() {
+                if let Some(conn) = observed {
+                    conn.ready.get_or_init(Instant::now);
                 }
-                result
             }
-        }))
-    } else {
-        builder
-    }
+            result
+        }
+    }))
 }
 
 pub(super) async fn get(
@@ -85,11 +81,7 @@ pub(super) async fn get(
     let start = Instant::now();
     let conn = Arc::new(Connection::default());
     let send = client.execute(request);
-    let result = if cfg!(debug_assertions) {
-        CONNECTION.scope(conn.clone(), send).await
-    } else {
-        send.await
-    };
+    let result = CONNECTION.scope(conn.clone(), send).await;
     let mut response = result.map_err(|error| {
         log.write(
             "WARN",
@@ -192,7 +184,7 @@ fn failure(error: &reqwest::Error) -> String {
     summary
 }
 
-#[cfg(all(test, debug_assertions))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use tokio::{io::AsyncWriteExt, net::TcpListener};

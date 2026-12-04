@@ -1,7 +1,10 @@
 mod catalog;
+#[cfg(test)]
 mod credential;
 mod diagnostics;
+mod feedback;
 mod http;
+mod installed;
 mod launch;
 mod models;
 mod pi;
@@ -24,9 +27,8 @@ mod lifecycle_test;
 #[path = "../tools/terminal.rs"]
 mod terminal;
 
-use catalog::{Index, MAX_RESPONSE, Platform, ResolvedSkill};
 use diagnostics::Diagnostics;
-use reqwest::{Client, Url};
+use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -34,79 +36,13 @@ use std::{collections::HashMap, sync::Arc};
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
-const PUBLIC_KEY: &str = include_str!(concat!(env!("OUT_DIR"), "/skill-public-key.pem"));
 type Result<T> = std::result::Result<T, &'static str>;
-
-enum SkillSource {
-    Local(PathBuf),
-    Published(Url, Vec<u8>),
-    Missing,
-}
-
-impl SkillSource {
-    fn configured(
-        log: &Diagnostics,
-        local_root: PathBuf,
-        index_url: Option<&str>,
-        key_pem: Option<&str>,
-    ) -> Self {
-        if index_url.is_none() && key_pem.is_none() {
-            log.write(
-                "INFO",
-                "catalog.config",
-                format_args!("使用本地 Skill 目录 {}", local_root.display()),
-            );
-            return Self::Local(local_root);
-        }
-        let url = index_url
-            .and_then(|value| Url::parse(value).ok())
-            .filter(|url| {
-                url.scheme() == "https"
-                    && url.host().is_some()
-                    && url.username().is_empty()
-                    && url.password().is_none()
-                    && url.fragment().is_none()
-            });
-        let public_key = key_pem.and_then(catalog::public_key);
-        if url.is_none() {
-            log.write(
-                "WARN",
-                "catalog.config",
-                format_args!("SKILL_INDEX_URL 缺失或不是有效的 HTTPS 索引地址"),
-            );
-        }
-        if public_key.is_none() {
-            let problem = if key_pem.is_none() {
-                "未提供"
-            } else {
-                "格式无效，需要 Ed25519 公钥 PEM"
-            };
-            log.write(
-                "WARN",
-                "catalog.config",
-                format_args!("SKILL_PUBLIC_KEY_FILE 公钥{problem}"),
-            );
-        }
-        if let Some((url, key)) = url.zip(public_key) {
-            log.write(
-                "INFO",
-                "catalog.config",
-                format_args!("已加载 Skill 地址和验签公钥"),
-            );
-            Self::Published(url, key)
-        } else {
-            Self::Missing
-        }
-    }
-}
 
 pub struct Setup {
     log: Arc<Diagnostics>,
     jobs: Mutex<HashMap<String, Arc<task::Job>>>,
     client: Client,
-    source: SkillSource,
-    catalog: Mutex<Option<Index>>,
-    cache: PathBuf,
+    root: PathBuf,
     pi_binary: PathBuf,
     credential_change: Mutex<()>,
 }
@@ -140,207 +76,206 @@ impl Setup {
                 );
             }
         }
-        let client = http::client_builder().https_only(true).build()?;
-        #[cfg(all(dev, debug_assertions))]
-        let local_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../skills");
-        #[cfg(not(all(dev, debug_assertions)))]
-        let local_root = resources.join("skills");
-        let source = SkillSource::configured(
-            &log,
-            local_root,
-            option_env!("SKILL_INDEX_URL")
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-            option_env!("SKILL_PUBLIC_KEY_FILE")
-                .filter(|s| !s.trim().is_empty())
-                .map(|_| PUBLIC_KEY),
-        );
+        let builder = http::client_builder().https_only(true);
+        #[cfg(feature = "desktop-e2e")]
+        let builder = if let Some(path) = std::env::var_os("DESKTOP_TEST_CA") {
+            let pem = std::fs::read(path).expect("读取 CI 的一次性 CA");
+            builder.add_root_certificate(reqwest::Certificate::from_pem(&pem)?)
+        } else {
+            builder
+        };
+        let client = builder.build()?;
         Ok(Self {
             log: Arc::new(log),
             jobs: Mutex::new(HashMap::new()),
             client,
-            source,
-            catalog: Mutex::new(None),
-            cache: data.join("skills-index.json"),
+            root: data.join("setup"),
             pi_binary: pi::binary_path(&resources),
             credential_change: Mutex::new(()),
         })
     }
 
-    async fn fetch_index(&self, url: &Url, key: &[u8]) -> Result<(Index, Vec<u8>)> {
-        let bytes = self
-            .get_public(url.clone(), "catalog.http", "Skill 索引")
-            .await?;
-        let index = catalog::parse_index(&bytes, key)?;
-        Ok((index, bytes))
-    }
-
-    async fn get_public(
+    async fn resolve_skill(
         &self,
-        url: Url,
-        stage: &'static str,
-        endpoint: &'static str,
-    ) -> Result<Vec<u8>> {
-        let (status, bytes) = http::get(&self.log, stage, endpoint, self.client.get(url)).await?;
-        if !status.is_success() {
-            return Err("network");
-        }
-        Ok(bytes)
-    }
-
-    async fn refresh(&self) -> (Vec<Platform>, Option<&'static str>) {
-        if let SkillSource::Local(root) = &self.source {
-            return match catalog::local::platforms(root, &self.log) {
-                Ok(platforms) => (platforms, None),
-                Err(code) => {
-                    self.log.write(
-                        "WARN",
-                        "catalog.local",
-                        format_args!("读取本地目录失败：{code}"),
-                    );
-                    (
-                        fallback_platforms(),
-                        Some("暂时无法读取安装信息，请稍后重试。"),
-                    )
-                }
-            };
-        }
-        let mut current = self.catalog.lock().await;
-        let SkillSource::Published(url, key) = &self.source else {
+        group: &models::ModelFamily,
+        key: &str,
+    ) -> Result<(
+        &'static catalog::Client,
+        catalog::ResolvedSkill,
+        &'static str,
+    )> {
+        let (source, result) = if cfg!(all(dev, debug_assertions)) {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../skills");
+            (
+                "local",
+                catalog::local::local_client(&root, group, &self.log),
+            )
+        } else {
+            let endpoint = catalog::endpoint(&group.family).ok_or("unavailable")?;
+            let remote =
+                catalog::read_skill(&self.log, endpoint, self.client.get(endpoint), key).await;
+            (
+                "remote",
+                remote.and_then(|bundle| catalog::select_remote(bundle, group)),
+            )
+        };
+        let (client, skill) = result.inspect_err(|why| {
             self.log.write(
                 "WARN",
-                "catalog.refresh",
-                format_args!("跳过读取：构建缺少有效的 Skill 发布配置"),
+                "skill.source",
+                format_args!("{} 来源={source}，读取失败（{why}）", group.family),
             );
-            return (fallback_platforms(), Some("此版本暂不支持自动安装。"));
+        })?;
+        self.log.write(
+            "INFO",
+            "skill.source",
+            format_args!("{}/{} 已选择 Skill，来源={source}", group.family, client.id),
+        );
+        Ok((client, skill, source))
+    }
+
+    async fn list_families(&self, families: &[models::ModelFamily], key: &str) -> Result<Value> {
+        // 每个家族最多读取一次，权限清单中没有的家族不会收到请求。
+        let read = |family: &'static str| async move {
+            if let Some(group) = families.iter().find(|c| c.family == family) {
+                Some(self.resolve_skill(group, key).await)
+            } else {
+                None
+            }
         };
-        if current.is_none() {
-            match std::fs::read(&self.cache) {
-                Ok(bytes) if bytes.len() <= MAX_RESPONSE => match catalog::parse_index(&bytes, key)
-                {
-                    Ok(index) => {
-                        self.log.write(
-                            "INFO",
-                            "catalog.cache",
-                            format_args!("已加载已验证缓存，修订号 {}", index.revision),
-                        );
-                        *current = Some(index);
-                    }
-                    Err(code) => self.log.write(
-                        "WARN",
-                        "catalog.cache",
-                        format_args!("缓存校验失败：{code}"),
-                    ),
-                },
-                Ok(_) => self
-                    .log
-                    .write("WARN", "catalog.cache", format_args!("缓存超过大小上限")),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    self.log
-                        .write("INFO", "catalog.cache", format_args!("没有本机缓存"));
-                }
-                Err(error) => self.log.write(
-                    "WARN",
-                    "catalog.cache",
-                    format_args!("读取缓存失败：{}", error.kind()),
-                ),
+        let (gpt, claude, gemini) = tokio::join!(read("gpt"), read("claude"), read("gemini"));
+        let mut bundles: HashMap<_, _> = [("gpt", gpt), ("claude", claude), ("gemini", gemini)]
+            .into_iter()
+            .filter_map(|(family, result)| result.map(|r| (family, r)))
+            .collect();
+        let mut message = None;
+        let mut platforms = Vec::with_capacity(families.len());
+        for group in families {
+            let result = bundles
+                .remove(group.family.as_str())
+                .unwrap_or(Err("unknownTool"));
+            match result {
+                Err("invalidKey") => return Err("invalidKey"),
+                Err("unavailable" | "unknownTool" | "withdrawnSkill") | Ok(_) => (),
+                Err(_) => message = Some("部分平台的安装信息暂不可用，可稍后重试。"),
             }
-        }
-        let mut warning = None;
-        match self.fetch_index(url, key).await {
-            Ok((index, bytes))
-                if current
-                    .as_ref()
-                    .is_none_or(|previous| index.revision > previous.revision) =>
-            {
-                self.log.write(
-                    "INFO",
-                    "catalog.verify",
-                    format_args!(
-                        "验签通过，启用修订号 {}，包含 {} 个平台",
-                        index.revision,
-                        index.skills.len()
-                    ),
-                );
-                *current = Some(index);
-                if let Some(parent) = self.cache.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                    let staged = self.cache.with_extension("tmp");
-                    match std::fs::write(&staged, bytes)
-                        .and_then(|()| std::fs::rename(staged, &self.cache))
-                    {
-                        Ok(()) => {
-                            self.log
-                                .write("INFO", "catalog.cache", format_args!("已保存签名目录"))
-                        }
-                        Err(error) => self.log.write(
-                            "WARN",
-                            "catalog.cache",
-                            format_args!("保存缓存失败：{}", error.kind()),
-                        ),
-                    }
+            let reason = result.as_ref().err().copied().map(|code| match code {
+                "unknownTool" => "当前版本尚未适配此工具或平台。",
+                "withdrawnSkill" => "安装服务已撤回此平台的 Skill（HTTP 410）。",
+                "missingSkill" => "安装服务尚未发布此平台的 Skill（HTTP 404）。",
+                "localSkillMissing" => "开发目录缺少此工具的本地 Skill。",
+                "localSkillUnavailable" => {
+                    "本地 Skill 尚未提供此工具在当前系统与架构上的安装方案。"
                 }
-            }
-            Ok((index, _)) => self.log.write(
-                "INFO",
-                "catalog.verify",
-                format_args!("验签通过，收到修订号 {}，保留当前目录", index.revision),
-            ),
-            Err(code) => {
-                self.log.write(
-                    "WARN",
-                    "catalog.refresh",
-                    format_args!("目录更新失败：{code}；缓存可用={}", current.is_some()),
-                );
-                warning = Some(if current.is_some() {
-                    "暂时无法更新安装信息，正在使用上次已验证的目录。"
-                } else {
-                    "暂时无法获取安装信息，请检查网络后重试。"
+                "localSkillInvalid" => "本地 Skill 的内容有误。",
+                "unavailable" => "Skill 暂无同时匹配本机和当前模型权限的安装目标。",
+                "skillPermission" => "当前密钥没有读取此平台 Skill 的权限。",
+                "rateLimited" => "Skill 服务请求过于频繁，请稍后重试。",
+                "network" => "无法读取远程 Skill，请检查网络后重试。",
+                "piGateway" => "Skill 指定的客户端连接地址不属于当前网关。",
+                _ => "远程 Skill 格式有误，请检查服务端发布内容。",
+            });
+            let (client, kind, source) = match result {
+                Ok((client, skill, source)) => {
+                    (Some(client), Some(skill.target.kind), Some(source))
+                }
+                Err(_) => (None, None, None),
+            };
+            // 只有一个兼容客户端时，即使 Skill 暂不可用也能查看任务和移除原有密钥。
+            let id = client
+                .or_else(|| {
+                    let mut known = catalog::CLIENTS.iter().filter(|c| c.compatible(group));
+                    let first = known.next()?;
+                    known.next().is_none().then_some(first)
                 })
+                .map_or("", |c| c.id);
+            platforms.push(json!({
+                "id": id, "name": client.map_or(group.family_name.as_str(), |c| c.tool),
+                "tool": client.map_or("", |c| c.tool),
+                "family": group.family, "familyName": group.family_name,
+                "kind": kind, "available": client.is_some(), "unavailableReason": reason, "skillSource": source,
+            }));
+        }
+        Ok(json!({ "platforms":platforms, "message":message, "canRetry":message.is_some() }))
+    }
+
+    async fn connect(&self, supplied: Option<Zeroizing<String>>) -> Result<Value> {
+        let _guard = self.credential_change.lock().await;
+        let previous = load_connection()?;
+        let legacy = if supplied.is_none() && previous.is_none() {
+            legacy_connection()?
+        } else {
+            None
+        };
+        let Some(key) = supplied.as_ref().or(previous.as_ref()).or(legacy.as_ref()) else {
+            return Ok(Value::Null);
+        };
+        if key.is_empty() || key.len() > 4096 || !key.bytes().all(|c| c.is_ascii_graphic()) {
+            return Err("invalidKey");
+        }
+        let changed = previous.as_ref() != Some(key);
+        if changed
+            && self
+                .jobs
+                .lock()
+                .await
+                .values()
+                .any(|job| job.status() == "running")
+        {
+            return Err("connectionBusy");
+        }
+        let key_hash = installed::key_hash(key);
+        let mut catalog = match models::discover(&self.pi_binary, key, &self.log).await {
+            Ok(authorized) => self.list_families(&authorized.platforms, key).await?,
+            Err(code @ ("network" | "rateLimited" | "piTimeout")) if supplied.is_none() => {
+                let mut platforms = Vec::new();
+                for client in catalog::CLIENTS {
+                    if let Some(record) = installed::Installed::load(&self.root, client.id)
+                        .ok()
+                        .flatten()
+                        .filter(|r| r.key_hash == key_hash)
+                    {
+                        platforms.push(json!({"id":client.id, "name":client.tool, "tool":client.tool,
+                            "family":record.family, "familyName":record.family, "kind":record.context["target"]["kind"],
+                            "available":false}));
+                    }
+                }
+                if platforms.is_empty() {
+                    return Err(code);
+                }
+                json!({"platforms":platforms,"message":"暂时无法读取在线目录，仍可打开本机已保存的客户端。","canRetry":true})
+            }
+            Err(code) => return Err(code),
+        };
+        if let Some(platforms) = catalog["platforms"].as_array_mut() {
+            for row in platforms {
+                let Some(id) = row["id"].as_str().filter(|id| !id.is_empty()) else {
+                    continue;
+                };
+                let record = installed::Installed::load(&self.root, id);
+                let unreadable = record.is_err();
+                let remembered = record.ok().flatten().is_some_and(|r| {
+                    r.key_hash == key_hash
+                        && row["family"].as_str() == Some(&r.family)
+                        && r.matches_kind(row["kind"].as_str())
+                });
+                let can_restore = has_backup(&self.root, id);
+                row["remembered"] = json!(remembered);
+                row["recordUnreadable"] = json!(unreadable);
+                row["canRestore"] = json!(can_restore);
             }
         }
-        let platforms = match current.as_ref() {
-            Some(index) => index.skills.iter().map(catalog::Skill::platform).collect(),
-            None => fallback_platforms(),
-        };
-        (platforms, warning)
+        if changed {
+            connection_entry()?
+                .set_password(key)
+                .map_err(|_| "storage")?;
+            self.jobs.lock().await.clear();
+            self.log.clear_all_models();
+        }
+        Ok(catalog)
     }
 
-    async fn target(&self, platform: &str) -> Result<ResolvedSkill> {
-        if let SkillSource::Local(root) = &self.source {
-            return catalog::local::target(root, platform, &self.log);
-        }
-        let SkillSource::Published(url, _) = &self.source else {
-            return Err("unavailable");
-        };
-        self.refresh().await;
-        let guard = self.catalog.lock().await;
-        let skill = guard
-            .as_ref()
-            .and_then(|index| index.skills.iter().find(|skill| skill.platform == platform))
-            .ok_or("unavailable")?;
-        if !skill.platform().available {
-            return Err("unavailable");
-        }
-        let package = url.join(&skill.path).map_err(|_| "protocol")?;
-        let bytes = self.get_public(package, "skill.http", "Skill 包").await?;
-        let result = skill.resolve(&bytes);
-        match result {
-            Ok(_) => self.log.write(
-                "INFO",
-                "skill.verify",
-                format_args!("Skill 摘要和安装目标校验通过"),
-            ),
-            Err(code) => self.log.write(
-                "WARN",
-                "skill.verify",
-                format_args!("Skill 校验失败：{code}"),
-            ),
-        }
-        result
-    }
-
-    async fn start(&self, platform: &str, key: Option<Zeroizing<String>>) -> Result<Value> {
+    async fn start(&self, platform: &str, family: &str, kind: Option<&str>) -> Result<Value> {
         let _guard = self.credential_change.lock().await;
         if let Some(job) = self
             .jobs
@@ -349,50 +284,45 @@ impl Setup {
             .get(platform)
             .filter(|j| j.status() == "running")
         {
-            return Ok(job.snapshot());
+            return if job_family(job) == Some(family) && kind.is_none_or(|k| k == job.target.kind) {
+                Ok(job.snapshot())
+            } else {
+                Err("clientBusy")
+            };
         }
-        if !catalog::valid_id(platform) {
+        if !catalog::valid_id(platform) || catalog::endpoint(family).is_none() {
             return Err("unavailable");
         }
+        self.log.clear_models(platform, family);
         self.log
             .write("INFO", "setup.start", format_args!("开始准备 {platform}"));
-        let skill = self.target(platform).await.inspect_err(|code| {
-            self.log.write(
-                "WARN",
-                "skill.target",
-                format_args!("无法确定安装目标：{code}"),
-            )
-        })?;
-        self.log.write(
-            "INFO",
-            "credentials.read",
-            format_args!(
-                "使用{}",
-                if key.is_some() {
-                    "本次提交的密钥"
-                } else {
-                    "本机已保存的密钥"
-                }
-            ),
-        );
-        let credential = match key {
-            Some(key) => key,
-            None => load_key(platform)?.ok_or("invalidKey")?,
-        };
-        if credential.is_empty()
-            || credential.len() > 4096
-            || !credential.bytes().all(|byte| byte.is_ascii_graphic())
-        {
-            return Err("invalidKey");
-        }
+        let credential = load_connection()?.ok_or("invalidKey")?;
+        let expected = catalog::CLIENTS
+            .iter()
+            .find(|c| c.id == platform)
+            .ok_or("unavailable")?;
         let models = models::bootstrap(
             &self.pi_binary,
-            platform,
-            &skill.target,
+            expected.tool,
+            family,
             &credential,
             &self.log,
         )
         .await?;
+        let (client, skill, source) = self.resolve_skill(&models.group, &credential).await?;
+        if client.id != platform || kind.is_some_and(|expected| expected != skill.target.kind) {
+            return Err("skillChanged");
+        }
+        let (minimum, maximum) = skill.target.bounds()?;
+        self.log.write(
+            "INFO",
+            "setup.target",
+            format_args!(
+                "{platform} 来源={source}，目标版本={}，最低版本={minimum}，最高版本={}",
+                skill.target.version,
+                maximum.map_or_else(|| "不限".into(), |v| v.to_string())
+            ),
+        );
         let mut startup = models.startup.iter();
         let mut last_failure = None;
         let (pi_model, workspace) = loop {
@@ -401,6 +331,8 @@ impl Setup {
                 pi: &selected.model,
                 pi_api: &selected.api,
             };
+            self.log
+                .record_models(platform, family, model.pi, None, &credential);
             self.log.write(
                 "INFO",
                 "models.pi",
@@ -437,7 +369,7 @@ impl Setup {
                 Err(code) => return Err(code),
             }
         };
-        let root = self.cache.parent().ok_or("storage")?.join("setup");
+        let root = self.root.clone();
         self.log
             .write("INFO", "credentials.save", format_args!("写入系统密钥库"));
         key_entry(platform)?
@@ -475,19 +407,17 @@ impl Setup {
     }
 }
 
-fn fallback_platforms() -> Vec<Platform> {
-    [
-        ("codex", "Codex"),
-        ("claude", "Claude"),
-        ("gemini", "Gemini"),
-    ]
-    .into_iter()
-    .map(|(id, name)| Platform {
-        id: id.into(),
-        name: name.into(),
-        available: false,
-    })
-    .collect()
+fn job_family(job: &task::Job) -> Option<&str> {
+    job.candidates.first()?.get("family")?.as_str()
+}
+
+fn has_backup(root: &std::path::Path, platform: &str) -> bool {
+    if platform == "gemini" {
+        root.join("gemini-pi-binding.json").is_file()
+            || root.join("gemini-native-binding").is_file()
+    } else {
+        root.join(format!("connection-{platform}.saved")).is_file()
+    }
 }
 
 pub(crate) fn client_key_entry(platform: &str) -> Result<keyring::Entry> {
@@ -505,8 +435,31 @@ fn key_entry(platform: &str) -> Result<keyring::Entry> {
     keyring::Entry::new("com.agentinit.app.setup.token-matrix.com", platform).map_err(|_| "storage")
 }
 
-fn load_key(platform: &str) -> Result<Option<Zeroizing<String>>> {
-    match key_entry(platform)?.get_password() {
+fn connection_entry() -> Result<keyring::Entry> {
+    keyring::Entry::new("com.agentinit.app.connection.token-matrix.com", "api-key")
+        .map_err(|_| "storage")
+}
+
+fn load_connection() -> Result<Option<Zeroizing<String>>> {
+    read_entry(connection_entry()?)
+}
+
+// 旧版按平台保存向导密钥。只有各平台使用同一把密钥时才可自动复验并迁移。
+fn legacy_connection() -> Result<Option<Zeroizing<String>>> {
+    let mut found = None;
+    for platform in ["codex", "claude", "gemini"] {
+        if let Some(value) = read_entry(key_entry(platform)?)? {
+            if found.as_ref().is_some_and(|previous| previous != &value) {
+                return Ok(None);
+            }
+            found = Some(value);
+        }
+    }
+    Ok(found)
+}
+
+fn read_entry(entry: keyring::Entry) -> Result<Option<Zeroizing<String>>> {
+    match entry.get_password() {
         Ok(value) => Ok(Some(Zeroizing::new(value))),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(_) => Err("storage"),
@@ -520,19 +473,39 @@ fn load_key(platform: &str) -> Result<Option<Zeroizing<String>>> {
     rename_all_fields = "camelCase"
 )]
 pub enum Action {
+    LogPath,
+    SendFeedback {
+        platform: Option<String>,
+        family: Option<String>,
+        categories: Vec<String>,
+        description: String,
+        stage: feedback::Stage,
+        elapsed_seconds: Option<u64>,
+    },
     ChooseDirectory,
-    Catalog,
+    Connect {
+        key: Option<String>,
+    },
     HasKey {
         platform: String,
     },
     Task {
         platform: String,
+        family: String,
+        kind: Option<String>,
     },
     Start {
         platform: String,
-        key: Option<String>,
+        family: String,
+        kind: Option<String>,
     },
     RemoveKey {
+        platform: String,
+    },
+    RestoreConfig {
+        platform: String,
+    },
+    ForgetInstallation {
         platform: String,
     },
     Snapshot {
@@ -560,6 +533,26 @@ pub async fn setup_execute(
         return Err("unavailable");
     }
     match action {
+        Action::LogPath => Ok(json!(setup.log.file)),
+        Action::SendFeedback {
+            platform,
+            family,
+            categories,
+            description,
+            stage,
+            elapsed_seconds,
+        } => {
+            feedback::send(
+                &setup,
+                platform,
+                family,
+                categories,
+                description,
+                stage,
+                elapsed_seconds,
+            )
+            .await
+        }
         Action::ChooseDirectory => {
             use tauri_plugin_dialog::DialogExt;
             let (send, receive) = tokio::sync::oneshot::channel();
@@ -568,15 +561,10 @@ pub async fn setup_execute(
             });
             Ok(json!(receive.await.map_err(|_| "launch")?))
         }
-        Action::Catalog => {
-            let (platforms, message) = setup.refresh().await;
-            Ok(
-                json!({ "platforms": platforms, "message": message, "canRetry": !matches!(setup.source, SkillSource::Missing) }),
-            )
-        }
+        Action::Connect { key } => setup.connect(key.map(Zeroizing::new)).await,
         Action::HasKey { platform } => {
             let _guard = setup.credential_change.lock().await;
-            let saved = load_key(&platform)
+            let saved = read_entry(key_entry(&platform)?)
                 .inspect_err(|code| {
                     setup.log.write(
                         "WARN",
@@ -587,13 +575,36 @@ pub async fn setup_execute(
                 .is_some();
             Ok(json!(saved))
         }
-        Action::Task { platform } if catalog::valid_id(&platform) => Ok(setup
-            .jobs
-            .lock()
-            .await
-            .get(&platform)
-            .map(|j| j.snapshot())
-            .unwrap_or(Value::Null)),
+        Action::Task {
+            platform,
+            family,
+            kind,
+        } if catalog::valid_id(&platform) => {
+            let _guard = setup.credential_change.lock().await;
+            if let Some(job) = setup.jobs.lock().await.get(&platform) {
+                return Ok(
+                    if job_family(job) == Some(&family)
+                        && kind.as_deref().is_none_or(|k| k == job.target.kind)
+                    {
+                        job.snapshot()
+                    } else {
+                        Value::Null
+                    },
+                );
+            }
+            let record = installed::Installed::load(&setup.root, &platform)?;
+            Ok(match record {
+                Some(r)
+                    if r.family == family
+                        && r.matches_kind(kind.as_deref())
+                        && load_connection()?
+                            .is_some_and(|k| installed::key_hash(&k) == r.key_hash) =>
+                {
+                    r.snapshot(&platform)
+                }
+                _ => Value::Null,
+            })
+        }
         Action::Task { .. } => Err("unavailable"),
         Action::Snapshot { task_id } => Ok(setup.job(&task_id).await?.snapshot()),
         Action::Cancel { task_id } => {
@@ -608,56 +619,82 @@ pub async fn setup_execute(
             let _guard = setup.credential_change.lock().await;
             let job = setup.job(&task_id).await?;
             if matches!(job.status(), "failed" | "cancelled") {
-                job.start(load_key(&job.platform)?.ok_or("invalidKey")?);
+                job.start(load_connection()?.ok_or("invalidKey")?);
             }
             Ok(job.snapshot())
         }
         Action::Launch { task_id, directory } => {
             let _guard = setup.credential_change.lock().await;
-            let job = setup.job(&task_id).await?;
-            if job.status() != "ready" {
-                return Err("launch");
+            let platform = if let Some(id) = task_id.strip_prefix("installed:") {
+                id.to_owned()
+            } else {
+                let job = setup.job(&task_id).await?;
+                if job.status() != "ready" {
+                    return Err("launch");
+                }
+                job.platform.clone()
+            };
+            let _lock = client_lock(&setup.root, &platform)?;
+            let record = installed::Installed::load(&setup.root, &platform)?.ok_or("launch")?;
+            if !load_connection()?.is_some_and(|k| installed::key_hash(&k) == record.key_hash) {
+                return Err("invalidKey");
             }
-            job.launch(directory.as_deref()).await?;
+            record
+                .entry
+                .check_connection(&setup.pi_binary, &record.context, &record.key_hash)
+                .await?;
+            let agy_root = (platform == "antigravity").then_some(setup.root.as_path());
+            record
+                .entry
+                .open(directory.as_deref(), &setup.root, agy_root)?;
             Ok(Value::Null)
         }
-        Action::Start { platform, key } => setup
-            .start(&platform, key.map(Zeroizing::new))
+        Action::Start {
+            platform,
+            family,
+            kind,
+        } => setup
+            .start(&platform, &family, kind.as_deref())
             .await
             .inspect_err(|code| {
                 setup
                     .log
                     .write("WARN", "setup.result", format_args!("准备结束：{code}"))
             }),
-        Action::RemoveKey { platform } => {
+        Action::ForgetInstallation { platform } => {
             let _guard = setup.credential_change.lock().await;
-            let existing = setup.jobs.lock().await.get(&platform).cloned();
+            if setup
+                .jobs
+                .lock()
+                .await
+                .get(&platform)
+                .is_some_and(|job| job.status() == "running")
+            {
+                return Err("clientBusy");
+            }
+            let _lock = client_lock(&setup.root, &platform)?;
+            installed::forget(&setup.root, &platform)?;
+            setup.jobs.lock().await.remove(&platform);
+            Ok(Value::Null)
+        }
+        Action::RemoveKey { ref platform } | Action::RestoreConfig { ref platform } => {
+            let restore = matches!(action, Action::RestoreConfig { .. });
+            let _guard = setup.credential_change.lock().await;
+            let existing = setup.jobs.lock().await.get(platform).cloned();
             if let Some(job) = &existing {
                 job.cancel().await;
             }
-            let root = setup.cache.parent().ok_or("storage")?.join("setup");
-            if !catalog::valid_id(&platform) {
-                return Err("unavailable");
-            }
-            std::fs::create_dir_all(&root).map_err(|_| "storage")?;
-            let lock = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(root.join(format!(".pi-{platform}.lock")))
-                .map_err(|_| "storage")?;
-            lock.try_lock().map_err(|_| "clientBusy")?;
-            if platform == "gemini" {
-                launch::remove_gemini_key(&setup.pi_binary, &root).await?;
-            }
-            match client_key_entry(&platform)?.delete_credential() {
+            let root = &setup.root;
+            let _lock = client_lock(root, platform)?;
+            launch::clean_connection(&setup.pi_binary, root, platform, restore).await?;
+            match client_key_entry(platform)?.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => (),
                 Err(_) => return Err("storage"),
             }
-            match key_entry(&platform)?.delete_credential() {
+            match key_entry(platform)?.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => {
-                    setup.jobs.lock().await.remove(&platform);
+                    installed::forget(root, platform)?;
+                    setup.jobs.lock().await.remove(platform);
                     setup.log.write(
                         "INFO",
                         "credentials.remove",
@@ -678,112 +715,69 @@ pub async fn setup_execute(
     }
 }
 
+pub(super) fn client_lock(root: &std::path::Path, platform: &str) -> Result<std::fs::File> {
+    if !catalog::CLIENTS.iter().any(|c| c.id == platform) {
+        return Err("unavailable");
+    }
+    std::fs::create_dir_all(root).map_err(|_| "storage")?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(format!(".pi-{platform}.lock")))
+        .map_err(|_| "storage")?;
+    lock.try_lock().map_err(|_| "clientBusy")?;
+    Ok(lock)
+}
+
 #[cfg(test)]
-mod tests {
+mod source_tests {
     use super::*;
 
-    #[cfg(all(dev, debug_assertions))]
     #[tokio::test]
-    async fn reads_bundled_skills_on_refresh_and_resolves_local_targets() {
-        use std::{fs, time::SystemTime};
-
-        let nonce = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let data =
-            std::env::temp_dir().join(format!("agent-init-skills-{}-{nonce}", std::process::id()));
-        let log = Diagnostics::new(&data);
-        let bundled = data.join("resources/skills");
-        let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../skills");
-        for platform in ["codex", "claude", "gemini"] {
-            let folder = format!("setup-{platform}");
-            fs::create_dir_all(bundled.join(&folder)).unwrap();
-            for file in ["manifest.json", "SKILL.md"] {
-                fs::copy(
-                    repository.join(&folder).join(file),
-                    bundled.join(&folder).join(file),
-                )
-                .unwrap();
-            }
-        }
-        let source = SkillSource::configured(&log, bundled, None, None);
-        assert!(matches!(&source, SkillSource::Local(_)));
-        let mut setup = Setup {
-            source,
-            log: Arc::new(log),
-            jobs: Mutex::new(HashMap::new()),
-            client: Client::new(),
-            catalog: Mutex::new(None),
-            cache: data.join("skills-index.json"),
-            pi_binary: data.join("unused"),
+    async fn listing_uses_only_the_builds_skill_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        // 模拟不可用的远程网关。即使仓库中的 Claude Skill 完整，发布模式也应报告错误。
+        let client = Client::builder()
+            .no_proxy()
+            .resolve("token-matrix.com", listener.local_addr().unwrap())
+            .timeout(std::time::Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let setup = Setup {
+            log: Arc::new(Diagnostics::new(dir.path())),
+            jobs: Mutex::default(),
+            client,
+            root: dir.path().into(),
+            pi_binary: PathBuf::new(),
             credential_change: Mutex::new(()),
         };
-        let (list, warning) = setup.refresh().await;
-        assert!(warning.is_none());
-        for id in ["codex", "claude", "gemini"] {
-            assert!(
-                list.iter()
-                    .any(|platform| platform.id == id && platform.available)
-            );
-            assert!(setup.target(id).await.is_ok());
-        }
-        let messages = fs::read_to_string(data.join("logs/setup.log")).unwrap();
-        assert!(messages.contains("[catalog.local]"));
-        assert!(!messages.contains("WARN"));
-        assert!(!setup.cache.exists());
-
-        let root = data.join("skills");
-        let folder = root.join("setup-example");
-        fs::create_dir_all(&folder).unwrap();
-        let arch = match std::env::consts::ARCH {
-            "x86_64" => "x64",
-            "aarch64" => "arm64",
-            _ => panic!("fixture requires a supported target architecture"),
+        let group = models::ModelFamily {
+            family: "claude".into(),
+            family_name: "Claude".into(),
+            tools: vec!["Claude Code".into()],
         };
-        let mut manifest = json!({
-            "schemaVersion": 1, "name": "setup-example", "platform": "example",
-            "displayName": "Example", "version": "1.0.0",
-            "steps": ["detect", "download", "install", "configure", "verify"], "targets": []
-        });
-        fs::write(
-            folder.join("SKILL.md"),
-            "---\nname: setup-example\n---\n测试步骤\n",
-        )
-        .unwrap();
-        fs::write(folder.join("manifest.json"), manifest.to_string()).unwrap();
-        setup.source = SkillSource::Local(root);
-        let (list, warning) = setup.refresh().await;
-        assert!(warning.is_none() && !list[0].available);
-        assert!(matches!(setup.target("example").await, Err("unavailable")));
-        manifest["targets"] = json!([{
-            "os": std::env::consts::OS, "arch": arch, "product": "example-cli",
-            "connection": {"protocol": "responses", "baseUrl": "https://token-matrix.com/v1"}
-        }]);
-        fs::write(folder.join("manifest.json"), manifest.to_string()).unwrap();
-        assert!(setup.refresh().await.0[0].available);
-        assert_eq!(
-            setup
-                .target("example")
-                .await
-                .unwrap()
-                .target
-                .connection
-                .protocol,
-            "responses"
-        );
-        fs::remove_file(folder.join("SKILL.md")).unwrap();
-        assert!(setup.refresh().await.1.is_some());
-        assert!(matches!(setup.target("example").await, Err("localRead")));
-        assert!(matches!(
-            SkillSource::configured(
-                &setup.log,
-                data.join("skills"),
-                Some("https://example.invalid"),
-                None
-            ),
-            SkillSource::Missing
-        ));
-        fs::remove_dir_all(data).unwrap();
+        let listing = setup.list_families(&[group], "fixture-only").await.unwrap();
+        let platform = &listing["platforms"][0];
+        if cfg!(all(dev, debug_assertions)) {
+            assert_eq!(platform["skillSource"], "local");
+            assert_eq!(platform["available"], true);
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        } else {
+            assert_eq!(platform["available"], false);
+            assert!(
+                platform["unavailableReason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("远程 Skill")
+            );
+            assert!(listener.accept().is_ok());
+        }
     }
 }

@@ -6,8 +6,8 @@ import { join } from "node:path";
 import { Transform, Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-export async function digest(file) {
-  const hash = createHash("sha256");
+export async function digest(file, algorithm = "sha256") {
+  const hash = createHash(algorithm);
   for await (const chunk of createReadStream(file)) hash.update(chunk);
   return hash.digest("hex");
 }
@@ -89,11 +89,19 @@ export function shell(command, options) {
 }
 
 const limit = 1024 ** 3;
+export function artifactChecksum(record) {
+  if (record?.sha512 !== undefined && record.sha256 === undefined && /^[a-f0-9]{128}$/.test(record.sha512))
+    return { algorithm: "sha512", expected: record.sha512 };
+  if (record?.sha256 !== undefined && record.sha512 === undefined && /^[a-f0-9]{64}$/.test(record.sha256))
+    return { algorithm: "sha256", expected: record.sha256 };
+  throw new Error("invalidManifest");
+}
+
 export async function fetchArtifact(record, cache, signal, progress) {
-  if (!record || !/^[a-f0-9]{64}$/.test(record.sha256)) throw new Error("invalidManifest");
+  const { algorithm, expected } = artifactChecksum(record);
   await mkdir(cache, { recursive: true });
-  const destination = join(cache, record.sha256);
-  if ((await digest(destination).catch(() => "")) === record.sha256) return destination;
+  const destination = join(cache, expected);
+  if ((await digest(destination, algorithm).catch(() => "")) === expected) return destination;
   let last;
   for (const source of record.urls) {
     const stage = destination + "." + randomUUID() + ".part";
@@ -116,7 +124,7 @@ export async function fetchArtifact(record, cache, signal, progress) {
         if (total > limit) throw new Error("artifactSize");
         let downloaded = 0,
           lastUpdate = 0;
-        const hash = createHash("sha256");
+        const hash = createHash(algorithm);
         const count = new Transform({
           transform(data, _encoding, done) {
             downloaded += data.length;
@@ -135,7 +143,7 @@ export async function fetchArtifact(record, cache, signal, progress) {
           createWriteStream(stage, { flags: "wx", mode: 0o600 }),
           { signal: abort },
         );
-        if (hash.digest("hex") !== record.sha256) throw new Error("digestMismatch");
+        if (hash.digest("hex") !== expected) throw new Error("digestMismatch");
         await rename(stage, destination);
         progress(downloaded, total);
         return destination;

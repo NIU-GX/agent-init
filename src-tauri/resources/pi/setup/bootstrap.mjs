@@ -13,7 +13,7 @@ const protocols = new Map([
 ]);
 const normalize = (p) => (typeof p === "string" ? p.trim().toLowerCase().replaceAll("_", "-") : "");
 const valid = (p) => typeof p === "string" && /^[a-z\d][a-z\d._/:-]{0,255}$/i.test(p);
-const tools = new Set([
+const toolCapabilities = new Set([
   "tools",
   "tool_use",
   "tool_calling",
@@ -31,6 +31,15 @@ const engineApi = (e) =>
     kimi: "openai-completions",
   })[normalize(e).replace(/-(?:cli|code)$/, "")];
 function connection(row) {
+  if (row.endpoints) {
+    const api = row.endpoints.map((path) => {
+      if (path === "POST /v1/responses") return "openai-responses";
+      if (path === "POST /v1/chat/completions") return "openai-completions";
+      if (path === "POST /v1/messages") return "anthropic-messages";
+      if (/^POST \/v1beta\/models\/[^/]+:(streamGenerateContent|generateContent)$/.test(path)) return "google-generative-ai";
+    }).find(Boolean);
+    return [api, "服务端点"];
+  }
   if (row.protocols) return [row.protocols.map((p) => protocols.get(normalize(p))).find(Boolean), "服务声明"];
   const engine = row.engines?.map(engineApi).find(Boolean);
   if (engine) return [engine, "兼容引擎"];
@@ -71,9 +80,10 @@ function newest(candidates) {
   const best = Math.max(...candidates.map((c) => c.created));
   return candidates.filter((c) => c.created === best);
 }
-export function rankModels(rows, platform, target) {
-  if (!Array.isArray(rows) || !rows.length) throw Error("emptyModelList");
-  const candidates = rows.map((r, i) => {
+function parseModels(rows) {
+  if (!Array.isArray(rows)) throw Error("protocol");
+  if (!rows.length) throw Error("emptyModelList");
+  return rows.map((r) => {
     if (typeof r?.id !== "string" || !r.id.trim()) throw Error("protocol");
     const alias = r.model ?? r.runtime_model ?? r.call_name;
     const list = (value) => {
@@ -81,60 +91,92 @@ export function rankModels(rows, platform, target) {
       if (!Array.isArray(value) || value.some((v) => typeof v !== "string")) throw Error("protocol");
       return value;
     };
-    const stamp = Number(r.created);
+    const stamp = r.created == null ? Date.parse(r.created_at) : Number(r.created);
     const created = Number.isSafeInteger(stamp) && stamp > 0 && stamp < 1e10 ? stamp :
       Number.isSafeInteger(stamp) && stamp >= 1e12 && stamp < 1e13 ? Math.floor(stamp / 1000) : null;
     return {
-      candidate: i + 1,
       created,
       id: r.id,
-      model: valid(alias?.trim()) ? alias.trim() : r.id.trim(),
+      family: normalize(r.family),
+      familyName: typeof r.family_name === "string" ? r.family_name.trim() : "",
+      tools: list(r.tools) ?? [],
+      endpoints: list(r.endpoints),
+      model: typeof alias === "string" && valid(alias.trim()) ? alias.trim() : r.id.trim(),
       engines: list(r.compatible_engines ?? r.engines),
       protocols: list(r.api_protocols ?? r.supported_protocols ?? r.protocols),
       capabilities: list(r.capabilities),
     };
   });
-  const usable = (c) =>
-    valid(c.model) &&
-    !specialized.test(c.model) &&
-    (!c.capabilities?.length || c.capabilities.some((cap) => !specialized.test(cap)));
-  let pool = candidates.filter(usable).map((c) => {
+}
+
+const basename = (model) => model.split("/").pop().toLowerCase();
+const isGpt = (model) => /^gpt-.+/.test(basename(model));
+const usable = (c) =>
+  valid(c.model) && !specialized.test(c.model) &&
+  (!c.capabilities?.length || c.capabilities.some((cap) => !specialized.test(cap)));
+
+// 每个家族只生成一张卡片，保留其文本模型支持的工具供 Skill 匹配。
+function modelFamilies(models) {
+  const families = new Map();
+  for (const row of models) {
+    if (!row.family || !usable(row)) continue;
+    if (!families.has(row.family)) {
+      families.set(row.family, { family: row.family, familyName: "", tools: new Set() });
+    }
+    const group = families.get(row.family);
+    group.familyName ||= row.familyName;
+    for (const raw of row.tools) {
+      const tool = raw.trim().toLowerCase();
+      if (tool) group.tools.add(tool);
+    }
+  }
+  return [...families.values()].map(({ family, familyName, tools }) => ({
+    family, familyName: familyName || family, tools: [...tools],
+  }));
+}
+
+export function discoverPlatforms(rows) {
+  return modelFamilies(parseModels(rows));
+}
+
+export function rankModels(rows, tool, family) {
+  const models = parseModels(rows);
+  const group = modelFamilies(models).find((g) => g.family === family);
+  if (!group || !tool) throw Error("noClientModel");
+  const candidates = models.filter((c) => usable(c) && c.family === family &&
+      c.tools.some((t) => t.trim().toLowerCase() === tool.toLowerCase()))
+    .map((c, i) => ({ ...c, candidate: i + 1 }));
+  if (!candidates.length) throw Error("noClientModel");
+  let pool = models.filter((c) => usable(c) && c.family === "gpt" && isGpt(c.model)).map((c) => {
     const [api, source] = connection(c);
     return { ...c, api, source, version: version(c.model) };
   });
   const startup = [];
   while (pool.length && startup.length < 3) {
-    let choices = pool.filter((c) => c.api);
-    if (!choices.length) {
-      const api = protocols.get(normalize(target.connection.protocol));
-      choices = pool
-        .filter(
-          (c) =>
-            api &&
-            !c.protocols &&
-            target.models?.includes(c.id) &&
-            (!c.engines || c.engines.some((e) => normalize(e).replace(/-(?:cli|code)$/, "") === platform)),
-        )
-        .map((c) => ({ ...c, api, source: "旧 Skill 指定" }));
-    }
+    let choices = newest(pool.filter((c) => c.api));
     if (!choices.length) break;
-    choices = newest(choices);
     const versions = new Map();
     for (const { version: v } of choices)
       if (v && (!versions.has(v[0]) || v[1] > versions.get(v[0]))) versions.set(...v);
     choices = newest(choices.filter((c) => !c.version || c.version[1] === versions.get(c.version[0])));
     const score = (c) =>
-      Number(c.capabilities?.some((t) => tools.has(t)) || false) * 2 + Number(Boolean(c.protocols));
+      Number(c.capabilities?.some((t) => toolCapabilities.has(t)) || false) * 2 + Number(Boolean(c.protocols));
     const best = choices.reduce((a, b) => (score(b) > score(a) ? b : a));
     startup.push({ model: best.model, api: best.api, source: best.source });
     pool = pool.filter((c) => c.model !== best.model);
   }
   if (!startup.length) throw Error("noPiModel");
-  return { candidates, startup };
+  return { candidates, startup, group };
+}
+
+export function catalogError(status, body = "") {
+  if (status === 402 || status === 400 && /额度(?:已用完|不足|已耗尽)|余额不足|insufficient_quota/i.test(body))
+    return "probeQuota";
+  return { 401: "invalidKey", 403: "permission", 429: "rateLimited" }[status] ?? "network";
 }
 
 async function bootstrap(trace) {
-  const { platform, target, key } = await new Response(Bun.stdin.stream()).json();
+  const { tool, family, key } = await new Response(Bun.stdin.stream()).json();
   const response = await fetch("https://token-matrix.com/v1/models", {
     headers: { Authorization: "Bearer " + key },
     redirect: "error",
@@ -142,24 +184,26 @@ async function bootstrap(trace) {
   });
   trace.status = response.status;
   trace.headersMs = Date.now() - trace.started;
-  if (!response.ok)
-    throw Error({ 401: "invalidKey", 403: "permission", 429: "rateLimited" }[response.status] ?? "network");
+  if (!response.ok && response.status !== 400) throw Error(catalogError(response.status));
   const chunks = [];
   let size = 0;
   for await (const chunk of response.body) {
     size += chunk.length;
     trace.bytes = size;
+    if (!response.ok && size > 8192) throw Error("network");
     if (size > 1024 * 1024) throw Error("protocol");
     chunks.push(chunk);
   }
+  const body = Buffer.concat(chunks).toString();
+  if (!response.ok) throw Error(catalogError(response.status, body));
   let catalog;
   try {
-    catalog = JSON.parse(Buffer.concat(chunks).toString());
+    catalog = JSON.parse(body);
   } catch {
     throw Error("protocol");
   }
   const data = catalog?.data;
-  return rankModels(data, platform, target);
+  return family ? rankModels(data, tool, family) : { platforms: discoverPlatforms(data) };
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const trace = { started: Date.now(), bytes: 0 };
@@ -170,7 +214,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       "protocol",
       "emptyModelList",
       "noPiModel",
+      "noClientModel",
       "invalidKey",
+      "probeQuota",
       "permission",
       "rateLimited",
     ]);

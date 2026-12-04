@@ -183,7 +183,7 @@ impl Installation {
         let Some(c) = c else { return Ok(false) };
         let (min, max) = self.target.bounds()?;
         let actual = semver::Version::parse(&c.version).map_err(|_| "discoveryFailed")?;
-        if actual > max {
+        if max.is_some_and(|upper| actual > upper) {
             return Err("versionTooNew");
         }
         if actual < min {

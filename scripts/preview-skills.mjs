@@ -1,23 +1,11 @@
-import { createPublicKey, generateKeyPairSync } from 'node:crypto';
+import { generateKeyPairSync } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { readBundles, createSkillIndex } from './package-skills.mjs';
 
-const indexUrl = process.env.SKILL_INDEX_URL || '/skills/index.json';
-const local = indexUrl === '/skills/index.json';
-let publicKey, signingKey;
-if (local) {
-  const pair = generateKeyPairSync('ed25519');
-  publicKey = pair.publicKey;
-  signingKey = pair.privateKey.export({ format: 'pem', type: 'pkcs8' });
-} else {
-  const url = new URL(indexUrl);
-  if (url.protocol !== 'https:' || !process.env.SKILL_PUBLIC_KEY_FILE) {
-    throw new Error('远程预览需 HTTPS 索引地址和 SKILL_PUBLIC_KEY_FILE 指定的发布公钥');
-  }
-  publicKey = createPublicKey(await readFile(process.env.SKILL_PUBLIC_KEY_FILE));
-}
-if (publicKey.asymmetricKeyType !== 'ed25519') throw new Error('需要 Ed25519 公钥');
+const indexUrl = '/skills/index.json';
+const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+const signingKey = privateKey.export({ format: 'pem', type: 'pkcs8' });
 const config = { indexUrl, publicKey: publicKey.export({ format: 'der', type: 'spki' }).toString('base64') };
 const packages = new Map();
 let generation = '', revision = 0;
@@ -38,7 +26,7 @@ const server = createServer(async (request, response) => {
     if (path === '/preview-catalog.mjs') {
       return send(200, 'text/javascript; charset=utf-8', await readFile(new URL('./preview-catalog.mjs', import.meta.url)));
     }
-    if (local && path === '/skills/index.json') {
+    if (path === indexUrl) {
       const bundles = await readBundles();
       const identity = bundles.map(bundle => bundle.sha256).join(':');
       if (identity !== generation) { generation = identity; revision++; }
@@ -46,7 +34,7 @@ const server = createServer(async (request, response) => {
       for (const bundle of bundles) packages.set('/skills/packages/' + bundle.sha256 + '.json', bundle.bytes);
       return send(200, 'application/json', JSON.stringify(index));
     }
-    if (local && packages.has(path)) return send(200, 'application/json', packages.get(path));
+    if (packages.has(path)) return send(200, 'application/json', packages.get(path));
     return send(404, 'text/plain', 'Not found');
   } catch (error) {
     console.error(error.message);

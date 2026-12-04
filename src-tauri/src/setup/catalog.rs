@@ -1,47 +1,14 @@
-use base64::{Engine, engine::general_purpose::STANDARD};
-use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 pub(super) mod local;
+mod published;
+mod remote;
+pub(super) use remote::{endpoint, read_skill, select as select_remote};
 
 pub const MAX_RESPONSE: usize = 1024 * 1024;
 
-#[derive(Deserialize)]
-struct Envelope {
-    payload: String,
-    signature: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Index {
-    schema_version: u32,
-    min_host_version: String,
-    pub revision: u64,
-    pub skills: Vec<Skill>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Skill {
-    name: String,
-    pub platform: String,
-    display_name: String,
-    version: String,
-    pub sha256: String,
-    pub path: String,
-    targets: Vec<System>,
-}
-
-#[derive(Deserialize)]
-struct System {
-    os: String,
-    arch: String,
-}
-
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Bundle {
     pub manifest: serde_json::Value,
@@ -53,18 +20,54 @@ pub struct ResolvedSkill {
     pub(super) bundle: Bundle,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Manifest {
-    schema_version: u32,
-    name: String,
-    platform: String,
-    #[serde(default)]
-    display_name: String,
-    version: String,
-    steps: Vec<String>,
-    targets: Vec<Target>,
+pub(super) struct Client {
+    pub id: &'static str,
+    pub tool: &'static str,
+    product: &'static str,
+    kind: &'static str,
+    family: &'static str,
 }
+
+impl Client {
+    pub(super) fn compatible(&self, group: &super::models::ModelFamily) -> bool {
+        group
+            .tools
+            .iter()
+            .any(|tool| self.tool.eq_ignore_ascii_case(tool))
+    }
+}
+
+// 同一家族的本地 Skill 按此顺序尝试。远程清单按发布者的目标顺序匹配。
+pub(super) const CLIENTS: &[Client] = &[
+    Client {
+        id: "codex",
+        tool: "Codex",
+        product: "codex-desktop",
+        kind: "desktop",
+        family: "gpt",
+    },
+    Client {
+        id: "claude",
+        tool: "Claude Code",
+        product: "claude-code",
+        kind: "cli",
+        family: "claude",
+    },
+    Client {
+        id: "antigravity",
+        tool: "Antigravity CLI",
+        product: "antigravity-cli",
+        kind: "cli",
+        family: "gemini",
+    },
+    Client {
+        id: "gemini",
+        tool: "Gemini CLI",
+        product: "gemini-cli",
+        kind: "cli",
+        family: "gemini",
+    },
+];
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Target {
@@ -91,7 +94,8 @@ pub struct Target {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Lifecycle {
     pub minimum: String,
-    pub maximum: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum: Option<String>,
     pub channels: Vec<String>,
     #[serde(default)]
     pub desktop: Option<DesktopIdentity>,
@@ -109,18 +113,56 @@ pub struct DesktopIdentity {
 }
 
 impl Target {
-    pub fn bounds(&self) -> Result<(semver::Version, semver::Version), &'static str> {
+    fn supports_installation(&self) -> bool {
+        let protocol = match self.product.as_str() {
+            "codex-desktop" | "codex" => "responses",
+            "claude-code" => "messages",
+            "gemini-cli" | "antigravity-cli" => "gemini",
+            _ => return false,
+        };
+        if self.connection.protocol != protocol {
+            return false;
+        }
+        if self.kind == "desktop"
+            && self
+                .lifecycle
+                .as_ref()
+                .and_then(|p| p.desktop.as_ref())
+                .is_none()
+        {
+            return false;
+        }
+        if self.product == "antigravity-cli"
+            && !matches!(
+                self.artifact.as_ref().and_then(|a| a.install.as_ref()),
+                Some(InstallFile::CopyExecutable | InstallFile::ExtractExecutable { .. })
+            )
+        {
+            return false;
+        }
+        self.artifact
+            .iter()
+            .chain(self.runtimes.iter().map(|r| &r.artifact))
+            .all(Artifact::usable)
+    }
+
+    pub fn bounds(&self) -> Result<(semver::Version, Option<semver::Version>), &'static str> {
         let parse = |s: &str| semver::Version::parse(s).map_err(|_| "invalidManifest");
         let target = parse(&self.version)?;
+        let open_ended = self.kind == "cli"
+            && matches!(self.product.as_str(), "claude-code" | "antigravity-cli");
         let Some(policy) = &self.lifecycle else {
-            return Ok((target.clone(), target));
+            return Ok((target.clone(), (!open_ended).then_some(target)));
         };
         let min = parse(&policy.minimum)?;
-        let max = parse(&policy.maximum)?;
+        let max = policy.maximum.as_deref().map(parse).transpose()?;
+        if !open_ended && max.is_none() {
+            return Err("invalidManifest");
+        }
         let mut channels = HashSet::new();
         let desktop = self.kind == "desktop";
         if target < min
-            || target > max
+            || max.as_ref().is_some_and(|upper| &target > upper)
             || policy.channels.is_empty()
             || desktop && policy.channels.len() != 1
             || desktop != policy.desktop.is_some()
@@ -128,7 +170,13 @@ impl Target {
                 !channels.insert(c)
                     || !match c.as_str() {
                         "npm" | "managed" => !desktop,
-                        "native" => !desktop && self.product == "claude-code",
+                        "native" => {
+                            !desktop
+                                && matches!(
+                                    self.product.as_str(),
+                                    "claude-code" | "antigravity-cli"
+                                )
+                        }
                         "winget" | "msstore" => desktop && self.os == "windows",
                         "homebrew" => desktop && self.os == "macos",
                         "flatpak" => desktop && self.os == "linux",
@@ -165,7 +213,7 @@ impl Target {
                 return Err("invalidManifest");
             }
         }
-        Ok((min, max))
+        Ok((min, if open_ended { None } else { max }))
     }
 }
 
@@ -174,8 +222,45 @@ impl Target {
 pub struct Artifact {
     pub urls: Vec<String>,
     pub redirect_origins: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sha512: String,
     pub install: Option<InstallFile>,
+}
+
+impl Artifact {
+    fn usable(&self) -> bool {
+        let https = |url: &String| {
+            reqwest::Url::parse(url).is_ok_and(|u| {
+                u.scheme() == "https"
+                    && u.has_host()
+                    && u.username().is_empty()
+                    && u.password().is_none()
+            })
+        };
+        let (hash, length) = match (self.sha256.is_empty(), self.sha512.is_empty()) {
+            (false, true) => (&self.sha256, 64),
+            (true, false) => (&self.sha512, 128),
+            _ => return false,
+        };
+        !self.urls.is_empty()
+            && self.urls.iter().all(https)
+            && hash.len() == length
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && match self.install.as_ref() {
+                None => false,
+                Some(InstallFile::ExtractExecutable { member }) => {
+                    !member.starts_with('-')
+                        && member
+                            .split(['/', '\\'])
+                            .all(|p| !p.is_empty() && p != "." && p != ".." && !p.contains(':'))
+                }
+                Some(_) => true,
+            }
+    }
 }
 
 #[derive(Clone, serde::Serialize, Deserialize)]
@@ -202,13 +287,6 @@ pub struct Connection {
     pub protocol: String,
 }
 
-#[derive(Serialize)]
-pub struct Platform {
-    pub id: String,
-    pub name: String,
-    pub available: bool,
-}
-
 fn system_matches(os: &str, arch: &str) -> bool {
     os == std::env::consts::OS
         && matches!(
@@ -228,162 +306,111 @@ pub fn valid_id(value: &str) -> bool {
         })
 }
 
-impl Skill {
-    pub fn platform(&self) -> Platform {
-        Platform {
-            id: self.platform.clone(),
-            name: self.display_name.clone(),
-            available: self
-                .targets
-                .iter()
-                .any(|target| system_matches(&target.os, &target.arch)),
-        }
-    }
+fn host_target(target: &serde_json::Value) -> bool {
+    system_matches(
+        target["os"].as_str().unwrap_or(""),
+        target["arch"].as_str().unwrap_or(""),
+    )
+}
 
-    pub fn resolve(&self, bytes: &[u8]) -> Result<ResolvedSkill, &'static str> {
-        if format!("{:x}", Sha256::digest(bytes)) != self.sha256 {
-            return Err("digestMismatch");
-        }
-        let bundle: Bundle = serde_json::from_slice(bytes).map_err(|_| "protocol")?;
-        let manifest = bundle.validate(&self.platform)?;
-        if manifest.version != self.version {
-            return Err("protocol");
-        }
-        Ok(ResolvedSkill {
-            target: manifest.target()?,
-            bundle,
-        })
-    }
+fn matches_client(target: &serde_json::Value, product: &str, kind: &str) -> bool {
+    target["kind"] == kind
+        && (target["product"] == product
+            || product == "codex-desktop" && kind == "desktop" && target["product"] == "codex")
 }
 
 impl Bundle {
-    fn validate(&self, platform: &str) -> Result<Manifest, &'static str> {
-        let manifest = Manifest::deserialize(&self.manifest).map_err(|_| "invalidManifest")?;
-        if !matches!(manifest.schema_version, 1 | 2)
-            || !valid_id(platform)
-            || manifest.platform != platform
-            || manifest.name != format!("setup-{platform}")
-            || semver::Version::parse(&manifest.version).is_err()
-            || manifest.steps != ["detect", "download", "install", "configure", "verify"]
-            || self.instructions.trim().is_empty()
+    fn targets(&self) -> super::Result<&[serde_json::Value]> {
+        if self.instructions.trim().is_empty() {
+            return Err("invalidSkill");
+        }
+        let targets = self
+            .manifest
+            .get("targets")
+            .and_then(|v| v.as_array())
+            .ok_or("invalidManifest")?;
+        if !targets.is_empty()
+            && !targets.iter().any(|t| {
+                ["os", "arch", "product", "kind"]
+                    .iter()
+                    .all(|&field| t[field].as_str().is_some_and(|s| !s.is_empty()))
+            })
         {
-            return Err("protocol");
+            return Err("invalidManifest");
         }
-        Ok(manifest)
+        Ok(targets)
     }
-}
 
-impl Manifest {
-    fn target(self) -> Result<Target, &'static str> {
+    pub(super) fn match_target(
+        &self,
+        platform: &str,
+        product: &str,
+        kind: &str,
+    ) -> super::Result<(&serde_json::Value, Target)> {
+        if !valid_id(platform) {
+            return Err("invalidSkill");
+        }
         let mut matches = self
-            .targets
-            .into_iter()
-            .filter(|t| system_matches(&t.os, &t.arch));
-        let target = matches.next().ok_or("unavailable")?;
-        if matches.next().is_some() || !valid_id(&target.connection.protocol) {
-            return Err("protocol");
+            .targets()?
+            .iter()
+            .filter(|t| host_target(t) && matches_client(t, product, kind));
+        let value = matches.next().ok_or("unavailable")?;
+        if matches.next().is_some() {
+            return Err("invalidManifest");
         }
-        if target.lifecycle.is_some() {
-            target.bounds()?;
+        let mut target = Target::deserialize(value).map_err(|_| "invalidManifest")?;
+        target.product = product.to_owned();
+        if !super::pi::trusted_gateway(&target.connection.base_url) {
+            return Err("piGateway");
         }
-        Ok(target)
+        target.bounds()?;
+        if !target.supports_installation() {
+            return Err("invalidManifest");
+        }
+        Ok((value, target))
     }
-}
 
-pub fn public_key(pem: &str) -> Option<Vec<u8>> {
-    let pem = pem
-        .trim()
-        .strip_prefix("-----BEGIN PUBLIC KEY-----")?
-        .strip_suffix("-----END PUBLIC KEY-----")?;
-    let der = STANDARD
-        .decode(pem.split_whitespace().collect::<String>())
-        .ok()?;
-    der.strip_prefix(&[
-        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-    ])
-    .filter(|key| key.len() == 32)
-    .map(<[u8]>::to_vec)
-}
-
-pub fn parse_index(bytes: &[u8], public_key: &[u8]) -> Result<Index, &'static str> {
-    let envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| "protocol")?;
-    let payload = STANDARD.decode(envelope.payload).map_err(|_| "protocol")?;
-    let signature = STANDARD
-        .decode(envelope.signature)
-        .map_err(|_| "signatureInvalid")?;
-    UnparsedPublicKey::new(&ED25519, public_key)
-        .verify(&payload, &signature)
-        .map_err(|_| "signatureInvalid")?;
-    let index: Index = serde_json::from_slice(&payload).map_err(|_| "protocol")?;
-    let host = semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("Cargo package version");
-    let version = semver::Version::parse(&index.min_host_version).map_err(|_| "protocol")?;
-    let mut seen = HashSet::new();
-    if index.schema_version != 1 || host < version {
-        return Err("incompatibleIndex");
-    }
-    if index.revision == 0
-        || index.skills.iter().any(|skill| {
-            !valid_id(&skill.platform)
-                || !seen.insert(&skill.platform)
-                || skill.name != format!("setup-{}", skill.platform)
-                || skill.display_name.trim().is_empty()
-                || skill.display_name.len() > 128
-                || semver::Version::parse(&skill.version).is_err()
-                || skill.sha256.len() != 64
-                || !skill.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
-                || skill.path != format!("packages/{}.json", skill.sha256)
+    pub(super) fn resolve(
+        mut self,
+        platform: &str,
+        product: &str,
+        kind: &str,
+    ) -> super::Result<ResolvedSkill> {
+        let (record, mut target) = self.match_target(platform, product, kind)?;
+        let mut selected = record.clone();
+        selected["product"] = serde_json::json!(target.product);
+        // Pi 用 name 建立任务目录。目录名和凭据条目都绑定宿主已识别的工具。
+        if target.kind == "cli"
+            && matches!(target.product.as_str(), "claude-code" | "antigravity-cli")
+        {
+            // 老网关发布的步骤会等待已移除的 helperCommand。制品仍取本次发布记录。
+            if target.product == "claude-code"
+                && self.instructions.contains("apiKeyHelper")
+                && self.instructions.contains("helperCommand")
+            {
+                let mut lines: Vec<_> = self
+                    .instructions
+                    .lines()
+                    .filter(|line| {
+                        !line.contains("apiKeyHelper") && !line.contains("helperCommand")
+                    })
+                    .collect();
+                lines.push("调用 connection_files 获取含 ANTHROPIC_AUTH_TOKEN 占位符的 settings.json 草稿，用 verify_client 提交入口和实际版本并验证连接。");
+                self.instructions = lines.join("\n");
+            }
+            if let Some(policy) = target.lifecycle.as_mut() {
+                policy.maximum = None;
+            }
+            if let Some(policy) = selected["lifecycle"].as_object_mut() {
+                policy.remove("maximum");
+            }
+        }
+        self.manifest["targets"] = serde_json::json!([selected]);
+        self.manifest["name"] = serde_json::json!(format!("setup-{platform}"));
+        self.manifest["platform"] = serde_json::json!(platform);
+        Ok(ResolvedSkill {
+            target,
+            bundle: self,
         })
-    {
-        return Err("protocol");
-    }
-    Ok(index)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ring::{
-        rand::SystemRandom,
-        signature::{Ed25519KeyPair, KeyPair},
-    };
-    use serde_json::json;
-
-    #[test]
-    fn accepts_publisher_index_and_rejects_tampering_or_incompatible_host() {
-        let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-        let pair = Ed25519KeyPair::from_pkcs8(key.as_ref()).unwrap();
-        let build = |host: &str, collision: bool| {
-            let sha = "1".repeat(64);
-            let skill = json!({
-                "name": "setup-codex", "platform": "codex", "displayName": "Codex",
-                "version": "1.0.0", "sha256": sha, "path": format!("packages/{sha}.json"),
-                "targets": [],
-            });
-            let skills = if collision {
-                vec![skill.clone(), skill]
-            } else {
-                vec![skill]
-            };
-            let payload = serde_json::to_vec(&json!({
-                "schemaVersion": 1, "revision": 1, "minHostVersion": host, "skills": skills,
-            }))
-            .unwrap();
-            json!({"payload": STANDARD.encode(&payload), "signature": STANDARD.encode(pair.sign(&payload).as_ref())})
-        };
-        let decode = |value| {
-            parse_index(
-                &serde_json::to_vec(&value).unwrap(),
-                pair.public_key().as_ref(),
-            )
-        };
-        assert_eq!(
-            decode(build("0.1.0", false)).unwrap().skills[0].platform,
-            "codex"
-        );
-        assert!(decode(build("999.0.0", false)).is_err());
-        assert!(decode(build("0.1.0", true)).is_err());
-        let mut altered = build("0.1.0", false);
-        altered["signature"] = json!(STANDARD.encode([0; 64]));
-        assert!(decode(altered).is_err());
     }
 }

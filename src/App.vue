@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import FeedbackDialog from "./FeedbackDialog.vue";
 import BrandLogo from "./BrandLogo.vue";
 import PlatformMark from "./PlatformMark.vue";
 import ThemeSwitch from "./ThemeSwitch.vue";
@@ -8,17 +9,25 @@ import { readText } from "@tauri-apps/plugin-clipboard-manager";
 import codexCover from "./assets/platforms/codex.webp";
 import claudeCover from "./assets/platforms/claude.webp";
 import geminiCover from "./assets/platforms/gemini.webp";
-import { describeError, phases, platformCards, setup, type Platform, type SetupTask } from "./setup";
+import { describeError, phases, setup, type Platform, type SetupTask } from "./setup";
 import "./style.css";
 
 const desktop = setup.desktop();
-const brands: Record<string, { company: string; cover: string }> = {
-  codex: { company: "OpenAI", cover: codexCover },
-  claude: { company: "Anthropic", cover: claudeCover },
-  gemini: { company: "Google", cover: geminiCover },
+const covers: Record<string, string> = {
+  gpt: codexCover,
+  claude: claudeCover,
+  gemini: geminiCover,
 };
-type Operation = "start" | "saved" | "paste" | "retry" | "cancel" | "launch" | "directory" | "remove";
-const platforms = ref(platformCards);
+function toolLabel(platform: Platform) {
+  if (!platform.tool) return "暂无可用安装方案";
+  if (platform.kind === "desktop") return platform.tool + " 桌面版";
+  return /\bCLI$/i.test(platform.tool) ? platform.tool : platform.tool + " CLI";
+}
+type Operation = "start" | "connect" | "paste" | "retry" | "cancel" | "launch" | "directory" | "remove" | "forget" | "restoreConfig";
+const platforms = ref<Platform[]>([]);
+const connected = ref(false);
+const editingKey = ref(true);
+const retrySaved = ref(false);
 const catalogMessage = ref("");
 const catalogCanRetry = ref(true);
 const catalogLoading = ref(desktop);
@@ -52,33 +61,82 @@ const transfer = computed(() => {
   return { bytes: t.downloaded, total: t.total && t.total > 0 ? t.total : null };
 });
 const ready = computed(() => task.value?.status === "ready");
+const feedback = ref<InstanceType<typeof FeedbackDialog> | null>(null);
+const submittedAt = ref<number | null>(null);
+const longWait = ref(false);
+const preparing = computed(() => ["start", "retry"].includes(pending.value ?? ""));
+const installSince = computed(() => {
+  if (preparing.value) return submittedAt.value;
+  if (task.value?.status === "running") return submittedAt.value ?? task.value.startedAt;
+  return null;
+});
+watch(installSince, (since, _, onCleanup) => {
+  longWait.value = false;
+  if (!since) return;
+  const timer = setTimeout(() => { longWait.value = true; }, Math.max(0, since + 600_000 - Date.now()));
+  onCleanup(() => clearTimeout(timer));
+});
+const feedbackStage = computed(() => {
+  if (preparing.value) return "preparing";
+  if (task.value) return task.value.status === "running" ? "installing" : task.value.status;
+  if (error.value || catalogMessage.value) return "failed";
+  return selected.value ? "configuration" : "catalog";
+});
 const stopped = computed(() => task.value?.status === "failed" || task.value?.status === "cancelled");
 let timer: ReturnType<typeof setTimeout> | undefined;
 let active = true;
 let viewGeneration = 0;
 
-async function refresh() {
+async function connect(value: string | null) {
+  const result = await setup.connect(value);
+  retrySaved.value = false;
+  if (!result) {
+    connected.value = false;
+    editingKey.value = true;
+    platforms.value = [];
+    return;
+  }
+  connected.value = true;
+  editingKey.value = false;
+  key.value = "";
+  platforms.value = result.platforms;
+  catalogMessage.value = result.message ?? "";
+  catalogCanRetry.value = result.canRetry ?? true;
+  await nextTick();
+  cards.value?.querySelector("button")?.focus();
+}
+
+async function restore() {
   catalogLoading.value = true;
-  catalogMessage.value = "";
-  catalogCanRetry.value = true;
-  try {
-    const result = await setup.catalog();
-    platforms.value = result.platforms;
-    catalogMessage.value = result.message ?? "";
-    catalogCanRetry.value = result.canRetry ?? true;
-  } catch (cause) {
-    catalogMessage.value = describeError(cause);
+  error.value = "";
+  try { await connect(null); }
+  catch (cause) {
+    connected.value = false;
+    editingKey.value = true;
+    platforms.value = [];
+    retrySaved.value = true;
+    error.value = describeError(cause);
   } finally {
     catalogLoading.value = false;
   }
 }
 
-onMounted(() => { if (desktop) void refresh(); });
+function submitKey() {
+  const value = key.value.trim();
+  if (value) void run("connect", () => connect(value));
+}
+
+onMounted(() => { if (desktop) void restore(); });
 onUnmounted(() => { active = false; clearTimeout(timer); });
 
 function setTask(next: SetupTask | null) {
   clearTimeout(timer);
   task.value = next;
+  if (next?.status === "ready" && selected.value) {
+    saved.value = true;
+    selected.value.remembered = true;
+    selected.value.canRestore = true;
+  }
   if (!active || next?.status !== "running") return;
   const generation = viewGeneration;
   const nextView = task.value;
@@ -100,8 +158,9 @@ function setTask(next: SetupTask | null) {
 }
 
 async function select(platform: Platform) {
+  submittedAt.value = null;
   const generation = ++viewGeneration;
-  readingPlatform.value = desktop && platform.available;
+  readingPlatform.value = desktop && Boolean(platform.id);
   selected.value = platform;
   saved.value = false;
   key.value = "";
@@ -113,7 +172,7 @@ async function select(platform: Platform) {
   title.value?.focus();
   if (!readingPlatform.value) return;
   try {
-    const [hasKey, existing] = await Promise.all([setup.hasKey(platform.id), setup.task(platform.id)]);
+    const [hasKey, existing] = await Promise.all([setup.hasKey(platform.id), setup.task(platform)]);
     if (generation !== viewGeneration) return;
     saved.value = hasKey;
     setTask(existing);
@@ -131,7 +190,8 @@ async function select(platform: Platform) {
 }
 
 async function back() {
-  const previous = selected.value?.id;
+  submittedAt.value = null;
+  const previous = selected.value;
   viewGeneration++;
   readingPlatform.value = false;
   setTask(null);
@@ -140,7 +200,7 @@ async function back() {
   error.value = "";
   await nextTick();
   for (const button of cards.value?.querySelectorAll("button") ?? []) {
-    if (button.dataset.platform === previous) { button.focus(); break; }
+    if (button.dataset.family === previous?.family) { button.focus(); break; }
   }
 }
 
@@ -167,15 +227,13 @@ async function run(operation: Operation, action: () => Promise<void>) {
   finally { pending.value = null; }
 }
 
-async function start(useSaved = false) {
+async function start() {
   const platform = selected.value;
   if (!desktop || !platform?.available || busy.value || readingPlatform.value) return;
-  const value = useSaved ? null : key.value.trim();
-  if (!useSaved && !value) { error.value = "请先粘贴密钥。"; input.value?.focus(); return; }
+  submittedAt.value = Date.now();
   viewGeneration++;
-  key.value = "";
-  await run(useSaved ? "saved" : "start", async () => {
-    setTask(await setup.start(platform.id, value));
+  await run("start", async () => {
+    setTask(await setup.start(platform));
     await nextTick();
     title.value?.focus();
   });
@@ -183,6 +241,7 @@ async function start(useSaved = false) {
 
 function taskAction(operation: "retry" | "cancel") {
   const id = task.value?.id;
+  if (id && operation === "retry" && !busy.value) submittedAt.value = Date.now();
   if (id) void run(operation, async () => { setTask(await setup[operation](id)); });
 }
 
@@ -193,41 +252,120 @@ function launch() {
 
 function removeKey() {
   const platform = selected.value;
-  if (!platform || !window.confirm("移除此平台在本机保存的密钥？已安装的客户端会保留。")) return;
+  if (!platform) return;
   void run("remove", async () => {
+    if (!await window.confirm("移除此平台在本机保存的密钥？已安装的客户端会保留。")) return;
     await setup.removeKey(platform.id);
+    platform.remembered = false;
+    if (platform.id === "gemini") platform.canRestore = false;
     await back();
   });
 }
 
-function replaceKey() {
-  setTask(null);
-  saved.value = true;
+function manageInstallation(operation: "forget" | "restoreConfig") {
+  const platform = selected.value;
+  const prompt = operation === "forget"
+    ? "删除此客户端的安装记录？客户端、当前配置和还原备份会保留。"
+    : "还原安装助手修改前的连接配置，并清除此客户端的安装记录和助手密钥？";
+  if (!platform) return;
+  void run(operation, async () => {
+    if (!await window.confirm(prompt)) return;
+    if (operation === "forget") {
+      await setup.forgetInstallation(platform.id);
+    } else {
+      await setup.restoreConfig(platform.id);
+      platform.canRestore = false;
+      saved.value = false;
+    }
+    platform.remembered = false;
+    platform.recordUnreadable = false;
+    setTask(null);
+    notice.value = operation === "forget" ? "已删除安装记录。" : "已还原连接配置。";
+  });
+}
+
+async function replaceKey() {
+  await back();
+  editingKey.value = true;
+  await nextTick();
+  input.value?.focus();
+}
+
+function cancelReplace() {
+  key.value = "";
   error.value = "";
-  notice.value = "";
-  void nextTick(() => input.value?.focus());
+  editingKey.value = false;
 }
 </script>
 
 <template>
   <div class="setup-window">
     <header class="setup-header">
-      <div class="brand"><BrandLogo aria-hidden="true" /><strong>Token Matrix</strong><span class="header-caption">安装助手</span></div>
-      <ThemeSwitch />
+      <div class="brand">
+        <span class="brand-mark"><BrandLogo aria-hidden="true" /></span>
+        <div class="brand-copy"><strong>Token Matrix</strong><span class="header-caption">安装助手</span></div>
+      </div>
+      <div class="header-actions" role="group" aria-label="窗口操作">
+        <button v-if="connected && !editingKey" type="button" class="header-action" title="更换 API Key"
+          :disabled="busy || catalogLoading" @click="replaceKey">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M14.5 3.5a6 6 0 0 0-5.6 8.2L3 17.6V21h3.5v-2.5H9V16h2l1.9-1.9a6 6 0 1 0 1.6-10.6Z" />
+            <circle cx="16.5" cy="7.5" r="1" />
+          </svg>
+          <span>更换 API Key</span>
+        </button>
+        <button v-if="desktop" type="button" class="header-action" title="问题反馈" @click="feedback?.open()">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M7 4.5h10A3.5 3.5 0 0 1 20.5 8v6a3.5 3.5 0 0 1-3.5 3.5h-6L5.5 21v-4A3.5 3.5 0 0 1 3.5 14V8A3.5 3.5 0 0 1 7 4.5Z" />
+            <path d="M8 9h8m-8 4h5" />
+          </svg>
+          <span>问题反馈</span>
+        </button>
+        <ThemeSwitch />
+      </div>
     </header>
+    <FeedbackDialog v-if="desktop" ref="feedback" :platform="selected?.id || null" :family="selected?.family ?? null" :connected="connected"
+      :stage="feedbackStage" :since="installSince" />
+    <p v-if="longWait" class="feedback" role="status">安装已持续 10 分钟，可提交诊断信息。
+      <button class="link" @click="feedback?.open()">反馈安装问题</button>
+    </p>
 
     <main class="setup-main" :class="{ 'is-picker': !selected }">
-      <section v-if="!selected" aria-label="平台目录">
+      <section v-if="editingKey" class="connection-panel config-body" aria-labelledby="connect-title">
+        <h1 id="connect-title">{{ connected ? '更换 API Key' : '连接 Token Matrix' }}</h1>
+        <p v-if="catalogLoading" class="feedback" role="status"><span class="spinner"></span>正在检查已保存的密钥…</p>
+        <form v-else class="key-form" @submit.prevent="submitKey">
+          <label for="api-key">API Key</label>
+          <div class="key-row">
+            <input id="api-key" ref="input" v-model="key" type="password" maxlength="4096" autocomplete="off"
+              spellcheck="false" placeholder="输入 Token Matrix API Key" :disabled="busy || !desktop" aria-describedby="key-help" />
+            <ActionButton type="button" class="paste" :loading="pending === 'paste'" pending-label="正在粘贴"
+              :disabled="busy || !desktop" @click="paste">粘贴</ActionButton>
+          </div>
+          <small id="key-help">验证后，密钥将保存在系统密钥库中，用于安装和发送反馈。</small>
+          <p v-if="!desktop" class="feedback" role="status">请在桌面客户端中继续安装。</p>
+          <p v-if="error" role="alert" class="error">{{ error }}</p>
+          <div class="actions">
+            <ActionButton class="primary" type="submit" :disabled="busy || !desktop || !key.trim()"
+              :loading="pending === 'connect'" pending-label="正在验证密钥">连接并查看平台 <span aria-hidden="true">→</span></ActionButton>
+            <button v-if="retrySaved" class="link" type="button" :disabled="busy" @click="restore">重试已保存的密钥</button>
+            <button v-if="connected" class="link" type="button" :disabled="busy" @click="cancelReplace">取消更换</button>
+          </div>
+        </form>
+      </section>
+      <section v-else-if="!selected" aria-label="平台目录">
         <div ref="cards" class="platforms" :aria-busy="catalogLoading">
-          <button v-for="platform in platforms" :key="platform.id" class="platform-card"
-            :data-platform="platform.id" :disabled="catalogLoading" @click="select(platform)">
+          <button v-for="platform in platforms" :key="platform.family" class="platform-card"
+            :data-platform="platform.id" :data-family="platform.family"
+            :disabled="catalogLoading" @click="select(platform)">
             <span class="platform-art" aria-hidden="true">
-              <img v-if="brands[platform.id]" :src="brands[platform.id]!.cover" alt="" width="720" height="489" />
-              <PlatformMark v-else :platform="platform.id" />
+              <img v-if="covers[platform.family]" :src="covers[platform.family]" alt="" width="720" height="489" />
+              <PlatformMark v-else :platform="platform.family" />
             </span>
             <span class="platform-copy">
-              <span class="platform-name">{{ platform.name }}</span>
-              <small v-if="brands[platform.id]">{{ brands[platform.id]!.company }}</small>
+              <span class="platform-name">{{ platform.familyName }}</span>
+              <small>{{ toolLabel(platform) }}</small>
+              <small v-if="platform.remembered">已安装</small>
             </span>
             <span class="card-arrow" aria-hidden="true">→</span>
           </button>
@@ -235,9 +373,9 @@ function replaceKey() {
         <p v-if="catalogLoading" class="feedback" role="status"><span class="spinner" aria-hidden="true"></span>正在读取安装信息…</p>
         <div v-else-if="catalogMessage" class="feedback">
           <span role="status">{{ catalogMessage }}</span>
-          <button v-if="catalogCanRetry" class="link" @click="refresh">重试</button>
+          <button v-if="catalogCanRetry" class="link" @click="restore">重试</button>
         </div>
-        <p v-else-if="!desktop" class="feedback" role="status"><span class="info-mark" aria-hidden="true">i</span>请在桌面客户端中继续安装。</p>
+        <p v-else-if="!platforms.length" class="feedback" role="status">当前密钥没有匹配的安装平台，可更换 API Key。</p>
       </section>
 
       <section v-else class="detail-view">
@@ -245,40 +383,31 @@ function replaceKey() {
         <div class="config-panel" :data-platform="selected.id">
           <div class="config-platform">
             <div class="config-cover" aria-hidden="true">
-              <img v-if="brands[selected.id]" :src="brands[selected.id]!.cover" alt="" />
-              <PlatformMark v-else :platform="selected.id" />
+              <img v-if="covers[selected.family]" :src="covers[selected.family]" alt="" />
+              <PlatformMark v-else :platform="selected.family" />
             </div>
             <div class="config-identity">
-              <span class="config-name">{{ selected.name }}</span>
-              <small v-if="brands[selected.id]">{{ brands[selected.id]!.company }}</small>
+              <span class="config-name">{{ selected.familyName }}</span>
+              <small>{{ toolLabel(selected) }}</small>
             </div>
           </div>
           <div v-if="!task" class="config-body">
             <h1 ref="title" tabindex="-1">连接配置</h1>
             <p v-if="readingPlatform" class="feedback" role="status"><span class="spinner" aria-hidden="true"></span>正在读取平台状态…</p>
-            <form v-else class="key-form" @submit.prevent="start()">
-              <label for="api-key">API Key</label>
-              <div class="key-row">
-                <input id="api-key" ref="input" v-model="key" type="password" maxlength="4096"
-                  autocomplete="off" spellcheck="false" placeholder="输入 Token Matrix 密钥"
-                  :disabled="busy || !desktop || !selected.available" aria-describedby="key-help" />
-                <ActionButton type="button" class="paste" :loading="pending === 'paste'" pending-label="正在粘贴"
-                  :disabled="busy || !desktop || !selected.available" @click="paste">粘贴</ActionButton>
-              </div>
-              <small id="key-help">将复用已有客户端，按需安装或升级，并更新它的用户连接配置。验证会消耗少量模型额度。</small>
-              <p v-if="!desktop || !selected.available" class="feedback" role="status">
-                {{ desktop ? '暂未提供适用于此设备的安装方案。' : '请在桌面客户端中继续安装。' }}
-              </p>
+            <div v-else class="key-form">
+              <p>将复用已有客户端，按需安装或升级，并更新它的用户连接配置。验证会消耗少量模型额度。</p>
+              <p v-if="selected.available && selected.skillSource === 'local'" class="feedback" role="status">开发模式，已选用本地 Skill。</p>
+              <p v-if="!selected.available" class="feedback" role="status">{{ selected.unavailableReason || "暂未提供适用于此设备的安装方案。" }}</p>
               <p v-if="error" class="error" role="alert">{{ error }}</p>
-              <div class="actions">
-                <ActionButton type="submit" class="primary" :disabled="busy || !desktop || !selected.available"
-                  :loading="pending === 'start'" pending-label="正在验证密钥">开始安装 <span aria-hidden="true">→</span></ActionButton>
-                <ActionButton v-if="saved && !key" type="button" class="secondary" :disabled="busy"
-                  :loading="pending === 'saved'" pending-label="正在验证已保存的密钥" @click="start(true)">使用已保存的密钥</ActionButton>
-              </div>
-              <ActionButton v-if="saved" type="button" class="link" :disabled="busy" :loading="pending === 'remove'"
-                pending-label="正在移除密钥" @click="removeKey">移除本机密钥</ActionButton>
-            </form>
+              <p v-if="notice" class="feedback" role="status">{{ notice }}</p>
+              <ActionButton class="primary" :disabled="busy || !selected.available" :loading="pending === 'start'"
+                pending-label="正在准备安装" @click="start">开始安装 <span aria-hidden="true">→</span></ActionButton>
+              <ActionButton v-if="saved" class="link" :disabled="busy" :loading="pending === 'remove'"
+                pending-label="正在移除密钥" @click="removeKey">移除此客户端密钥</ActionButton>
+              <ActionButton v-if="selected.canRestore" class="link" :disabled="busy" :loading="pending === 'restoreConfig'"
+                pending-label="正在还原" @click="manageInstallation('restoreConfig')">还原连接配置</ActionButton>
+              <button v-if="selected.recordUnreadable" class="link" :disabled="busy" @click="manageInstallation('forget')">删除安装记录</button>
+            </div>
           </div>
           <div v-else class="config-body task-body">
             <div class="task-heading">
@@ -298,6 +427,8 @@ function replaceKey() {
                 <ActionButton v-if="task.canRetry" class="primary" :disabled="busy" :loading="pending === 'retry'"
                   pending-label="正在重试" @click="taskAction('retry')">重试</ActionButton>
                 <button class="link" :disabled="busy" @click="replaceKey">返回密钥页</button>
+                <button v-if="selected.canRestore" class="link" :disabled="busy" @click="manageInstallation('restoreConfig')">还原连接配置</button>
+                <button v-if="selected.remembered" class="link" :disabled="busy" @click="manageInstallation('forget')">删除安装记录</button>
               </template>
               <ActionButton v-else class="secondary cancel-task" :disabled="busy" :loading="pending === 'cancel'"
                 pending-label="正在取消" @click="taskAction('cancel')">取消任务</ActionButton>
@@ -320,7 +451,7 @@ function replaceKey() {
           <details v-if="ready" class="settings">
               <summary>
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M3 7h5m4 0h9M3 17h10m4 0h4"/><circle cx="10" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></svg>
-                目录与密钥设置
+                客户端管理
               </summary>
               <div class="settings-actions">
                 <ActionButton class="link" :disabled="busy" :loading="pending === 'directory'" pending-label="正在选择目录"
@@ -328,12 +459,17 @@ function replaceKey() {
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5h7l2 3h9v11H3z" /></svg>选择项目目录
                 </ActionButton>
                 <small v-if="directory" class="path">{{ directory }}</small>
+                <button v-if="selected.available" class="link" :disabled="busy" @click="start">重新配置客户端</button>
+                <ActionButton v-if="selected.canRestore" class="link" :disabled="busy" :loading="pending === 'restoreConfig'"
+                  pending-label="正在还原" @click="manageInstallation('restoreConfig')">还原连接配置</ActionButton>
+                <ActionButton class="link" :disabled="busy" :loading="pending === 'forget'"
+                  pending-label="正在删除" @click="manageInstallation('forget')">删除安装记录</ActionButton>
                 <button class="link" :disabled="busy" @click="replaceKey">
                   <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="9" r="4"/><path d="m11 12 8 8 2-2-2-2 1-1-2-2"/></svg>更换密钥
                 </button>
                 <ActionButton class="link remove-key" :disabled="busy" :loading="pending === 'remove'"
                   pending-label="正在移除密钥" @click="removeKey">
-                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7"/></svg>移除本机密钥
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7"/></svg>移除此客户端密钥
                 </ActionButton>
               </div>
           </details>

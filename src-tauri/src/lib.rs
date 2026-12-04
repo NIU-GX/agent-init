@@ -1,4 +1,7 @@
 use tauri::Manager;
+#[cfg(feature = "desktop-e2e")]
+#[path = "../../tests/desktop/driver.rs"]
+mod desktop_ci;
 mod setup;
 #[cfg(test)]
 mod tools;
@@ -27,7 +30,10 @@ pub fn run() {
         })();
         std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(feature = "desktop-e2e")]
+    let builder = builder.plugin(desktop_ci::plugin());
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {

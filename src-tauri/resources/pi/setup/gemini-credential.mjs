@@ -16,39 +16,54 @@ const managedLine = (line) =>
   );
 async function restoreRouting(saved) {
   const envPath = join(dirname(settingsPath), ".env");
-  const env = await readFile(envPath, "utf8");
-  const raw = await readFile(settingsPath, "utf8");
-  const settings = JSON.parse(raw);
+  async function optional(path) {
+    try { return await readFile(path, "utf8"); }
+    catch (error) { if (error.code === "ENOENT") return null; throw error; }
+  }
+  const env = await optional(envPath);
+  const raw = await optional(settingsPath);
+  const settings = JSON.parse(raw || "{}");
   const current = {
     auth: settings.security?.auth?.selectedType ?? null,
     model: settings.model?.name ?? null,
   };
-  const routingMatches =
-    JSON.stringify(current) === JSON.stringify(saved.installedRouting.settings) &&
-    JSON.stringify(env.split(/\r?\n/).filter(managedLine)) === JSON.stringify(saved.installedRouting.env);
+  const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const routingLines = (env || "").split(/\r?\n/).filter(managedLine);
+  const matchesEnv = equal(routingLines, saved.installedRouting.env);
+  const matchesSettings = equal(current, saved.installedRouting.settings);
+  const previous = saved.previousRouting;
+  const strict = action === "restore";
+  if (strict && ((!matchesEnv && !equal(routingLines, previous.env)) ||
+      (!matchesSettings && !equal(current, previous.settings)))) throw Error("restoreConflict");
+  const routingMatches = matchesEnv && matchesSettings;
   async function update(path, before, after) {
+    if (before === after) return;
+    if ((await optional(path)) !== before) throw Error("restoreConflict");
+    if (after === null) { await unlink(path); return; }
     const tmp = path + "." + randomUUID() + ".tmp";
     await writeFile(tmp, after, { mode: 0o600, flag: "wx" });
     try {
-      if ((await readFile(path, "utf8")) !== before) throw new Error();
+      if ((await optional(path)) !== before) throw Error("restoreConflict");
       await rename(tmp, path);
     } finally {
       await unlink(tmp).catch(() => {});
     }
   }
-  if (routingMatches) {
-    const previous = saved.previousRouting;
-    const lines = env
+  if (routingMatches || (strict && matchesEnv)) {
+    const lines = (env || "")
       .trimEnd()
       .split(/\r?\n/)
       .filter((line) => !managedLine(line))
       .concat(previous.env);
-    await update(envPath, env, lines.join("\n") + "\n");
+    const remove = strict && previous.envAbsent && !lines.some(line => line.trim());
+    await update(envPath, env, remove ? null : lines.join("\n") + "\n");
+  }
+  if (routingMatches || (strict && matchesSettings)) {
     for (const [parent, field, value] of [
-      [settings.security.auth, "selectedType", previous.settings.auth],
+      [settings.security?.auth, "selectedType", previous.settings.auth],
       [settings.model, "name", previous.settings.model],
     ]) {
-      if (value === null) delete parent[field];
+      if (value === null) { if (parent) delete parent[field]; }
       else parent[field] = value;
     }
   }
@@ -62,9 +77,17 @@ async function restoreRouting(saved) {
     if (!settings.hooks.BeforeModel.length) delete settings.hooks.BeforeModel;
     if (!Object.keys(settings.hooks).length) delete settings.hooks;
   }
-  if (routingMatches || removedHook)
-    await update(settingsPath, raw, JSON.stringify(settings, null, 2) + "\n");
-  return routingMatches;
+  if (routingMatches || (strict && matchesSettings) || removedHook) {
+    if (strict && previous.settingsAbsent) {
+      if (settings.security?.auth && !Object.keys(settings.security.auth).length) delete settings.security.auth;
+      for (const field of ["security", "model"]) {
+        if (settings[field] && !Object.keys(settings[field]).length) delete settings[field];
+      }
+    }
+    const remove = strict && previous.settingsAbsent && !Object.keys(settings).length;
+    await update(settingsPath, raw, remove ? null : JSON.stringify(settings, null, 2) + "\n");
+  }
+  return strict || routingMatches;
 }
 async function run() {
   const core = (await readdir(dirname(entry))).sort().find((name) => /^core-[A-Z0-9]+\.js$/.test(name));
@@ -79,10 +102,12 @@ async function run() {
     if (value === null) await vault.deletePassword(name);
     else await vault.setPassword(name, value);
   }
-  if (action === "remove") {
+  if (action === "remove" || action === "restore") {
+    if (action === "restore" && (!saved || (current !== saved.previous && (!current || digest(current) !== saved.installed))))
+      throw Error("restoreConflict");
     if (saved) {
       const ours = current && digest(current) === saved.installed;
-      if (ours || saved.bridge) {
+      if (ours || saved.bridge || action === "restore") {
         const restored = await restoreRouting(saved);
         if (ours) await restore(restored ? saved.previous : null);
         if (restored || saved.bridge) await vault.deletePassword(backup);
@@ -127,7 +152,7 @@ async function run() {
 }
 try {
   await run();
-} catch {
-  process.exitCode = 1;
+} catch (error) {
+  process.exitCode = error.message === "restoreConflict" ? 2 : 1;
 }
 process.stdin.destroy();
