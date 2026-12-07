@@ -74,9 +74,7 @@ def install_command(agent, artifact=None, install=None, bin_dir=None):
 def live_terminal_request(agent, challenge, cwd, model):
     # 启动新终端，读取安装器写入的用户 PATH 和配置。调用参数作为数据传递。
     prompt = f"Reply with only {challenge}"
-    if agent == "codex":
-        args = ["codex", "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "--json", prompt]
-    elif agent == "claude":
+    if agent == "claude":
         args = ["claude", "-p", prompt, "--output-format", "json", "--no-session-persistence", "--strict-mcp-config"]
     elif agent == "antigravity":
         args = ["agy", "--model", "gemini-api://" + model, "-p", prompt, "--output-format", "json",
@@ -101,18 +99,23 @@ def live_terminal_request(agent, challenge, cwd, model):
     else:
         shell = env.get("SHELL") or ("/bin/zsh" if sys.platform == "darwin" else "/bin/bash")
         command = [shell, "-lic", 'exec "$@"', shell, *args]
-    result = subprocess.run(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    result = subprocess.run(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             timeout=120)
     if result.returncode:
-        raise RuntimeError(f"新终端中的 {args[0]} 退出码为 {result.returncode}")
+        # 线上响应可能包含用户数据，只报告预定义的类别。
+        diagnostic = (result.stderr + b"\n" + result.stdout).lower()
+        reason = next((label for marker, label in (
+            (b"commandnotfoundexception", "终端找不到客户端命令"),
+            (b"git-bash", "客户端报告 Git Bash 环境异常"),
+            (b"invalid api key", "API Key 验证失败"),
+            (b"401", "可能与身份验证有关"), (b"403", "可能与访问权限有关"),
+            (b"429", "可能与限流或额度有关"),
+        ) if marker in diagnostic), "客户端未返回可识别的错误类别")
+        raise RuntimeError(f"新终端中的 {args[0]} 退出码为 {result.returncode}，{reason}")
     return read_reply(agent, result.stdout)
 
 
 def read_reply(agent, output):
-    if agent == "codex":
-        events = [json.loads(line) for line in output.splitlines() if line.strip()]
-        return next(event["item"]["text"].strip() for event in reversed(events)
-                    if event.get("type") == "item.completed" and event["item"]["type"] == "agent_message")
     reply = json.loads(output)
     if reply.get("error") or reply.get("is_error"):
         raise RuntimeError(f"{agent} 返回错误")

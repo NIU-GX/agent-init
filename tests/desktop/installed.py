@@ -68,6 +68,16 @@ def stop_app(app):
         app.wait()
 
 
+def verify_codex_desktop(record):
+    target = record["context"]["target"]
+    entry = record["entry"]
+    if target["kind"] != "desktop" or target["product"] != "codex-desktop" or entry.get("desktop") is not True:
+        raise RuntimeError("安装记录与 Codex Desktop 验收目标不匹配")
+    if not entry.get("probeHash"):
+        raise RuntimeError("缺少桌面包内运行时探针记录")
+    verify_window(entry["program"])
+
+
 def test_live(agent, executable, directory):
     key = os.environ.pop("TOKEN_MATRIX_E2E_KEY", "")
     if not key.strip():
@@ -107,10 +117,8 @@ def test_live(agent, executable, directory):
             raise RuntimeError("客户端安装记录与本次 Key 不符")
         if entry["desktop"] != (record["context"]["target"]["kind"] == "desktop") or not entry["model"]:
             raise RuntimeError("客户端类型或模型不符合本项验收")
-        if entry["desktop"]:
-            if not entry.get("probeHash"):
-                raise RuntimeError("缺少桌面包内运行时探针记录")
-            verify_window(entry["program"])
+        if agent == "codex":
+            verify_codex_desktop(record)
             print("真实 Key：桌面包内运行时已取得线上回复，桌面主窗口已打开", flush=True)
         else:
             challenge = "terminal-" + uuid4().hex
@@ -161,7 +169,8 @@ def test_installed(agent, executable, directory, output):
                 if agent == "codex":
                     if not gateway.entry:
                         raise AssertionError("缺少本次安装的桌面入口")
-                    verify_window(gateway.entry["program"])
+                    receipt = app_data() / "setup" / "installed-codex.json"
+                    verify_codex_desktop(json.loads(receipt.read_text(encoding="utf-8")))
                     print("Codex Desktop 同包请求和 GUI 窗口已通过验收", flush=True)
                     return
                 challenge = "terminal-" + uuid4().hex
@@ -186,8 +195,12 @@ def test_installed(agent, executable, directory, output):
 
 
 if __name__ == "__main__":
-    if os.environ.get("DESKTOP_RUNNER_TYPE") != "github-hosted":
-        sys.exit("本脚本需要 GitHub 托管的一次性 runner 来隔离证书和系统凭据")
+    runner = os.environ.get("DESKTOP_RUNNER_TYPE")
+    sandbox = (runner == "windows-sandbox" and sys.platform == "win32"
+               and os.environ.get("USERNAME", "").lower() == "wdagutilityaccount"
+               and os.environ.get("DESKTOP_TEST_MODE") == "fixture")
+    if runner != "github-hosted" and not sandbox:
+        sys.exit("请通过一次性 Windows 沙盒或 GitHub 托管运行机执行安装验收")
     executable = Path(os.environ["DESKTOP_EXECUTABLE"]).resolve(strict=True)
     mode = os.environ["DESKTOP_TEST_MODE"]
     with tempfile.TemporaryDirectory(prefix="desktop-ci-", ignore_cleanup_errors=True) as temp:

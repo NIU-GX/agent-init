@@ -2,15 +2,25 @@
 
 ## GitHub Actions 桌面全流程
 
-### 使用真实 Key 验收线上链路
+### 日常验证
 
-在仓库 Actions Secrets 中添加 `TOKEN_MATRIX_E2E_KEY`，使用可读取模型目录、可调用安装所需模型及三个客户端目标模型的 Token Matrix Key。在 GitHub Actions 的「桌面端 CI/CD」选择待验收的仓库分支，手动运行并勾选「使用真实 Token Matrix Key 验收三个客户端」。也可以运行 `gh workflow run desktop.yml --ref <分支> -f live=true`。
+PR 和推送到 `main` 会在 Windows 上运行 `npm ci`、`npm run build`、`npm test`、`npm run test:e2e -- --workers=2` 和 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib`。开发时可在本机按下方测试规则选择受影响的用例。同一 PR 再次提交会取消旧运行。
 
-八个「真实 Key 线上验收」任务分别安装桌面包，在真实 WebView 中输入 Key，使用线上模型目录和 Pi 模型完成安装与配置。客户端必须使用这把 Key 对应的配置取得线上模型对随机口令的回复。Codex 按远程清单的形态验收，桌面目标验证包内运行时并打开主窗口，CLI 目标从新终端运行 codex exec。Claude Code 和 Antigravity 也从新终端再次验证。每项会消耗线上额度。测试使用公网 DNS 和正常 HTTPS 信任链，仅在验收步骤读取 Secret，线上模式不上传页面、截图或配置文件。
+### 本机 Windows 安装与调用
 
-### PR 本地网关回归
+在 Windows x64 上启用 Windows 沙盒并完成系统要求的重启。宿主机使用项目的 npm、Rust、Tauri 构建环境和 Python 3。在仓库目录运行 `npm run test:installed -- claude`，也可把客户端换成 `antigravity` 或 `codex`。每次运行只验收一个客户端，构建启用 `desktop-e2e` 的 NSIS 包，打开全新沙盒、静默安装并在真实 WebView 执行安装流程。CLI 从新终端请求随机口令，Codex Desktop 使用 Microsoft Store 渠道，核对包内运行时回复和主窗口。沙盒需要联网下载依赖和官方客户端，模型由本地测试网关响应。
 
-发起 PR、推送到 main 或手动运行「桌面端 CI/CD」会构建三个原生测试安装包。每个受支持的组合使用独立的临时运行机，安装 NSIS、DMG 或 DEB，启动 Token Matrix，在真实 WebView 输入测试 Key、选择客户端并点击「开始安装」。
+命令以退出码报告结果，`desktop-diagnostics/<客户端>-*/sandbox.log` 记录沙盒安装与验收输出。宿主机只向沙盒共享只读测试材料和本次运行专用的诊断输出目录。
+
+### 手动排查安装问题
+
+在 Actions 的「桌面端 CI/CD」手动选择分支、平台和客户端。默认验收 Windows 上的 Codex Desktop，使用本地测试网关。可运行 `gh workflow run desktop.yml --ref <分支> -f platform=windows -f agent=codex`。两个选择都设为 `all` 可验收全部八项。Linux 支持 Claude Code 和 Antigravity。工作流先验证所选组合，再运行基础检查，并为每个选中的平台构建一个测试包。
+
+需要联调线上服务时，在仓库 Secrets 中配置具备模型目录、Pi 和所选客户端目标模型权限的 `TOKEN_MATRIX_E2E_KEY`，并勾选真实 Key 或传 `-f live=true`。Codex 的线上目录也必须提供桌面安装目标，验收会检查安装记录、同包运行时探针和可见主窗口。每项线上验收消耗模型额度，使用公网 DNS 和正常 HTTPS 信任链。只有验收步骤读取 Key，线上模式不上传诊断文件。
+
+### 标签发布与安装验收
+
+推送匹配桌面版本的 `v*` 标签后，工作流构建三个原生测试包和六个正式包。每个受支持的客户端与系统组合使用独立的临时运行机，安装 NSIS、DMG 或 DEB，在真实 WebView 输入测试 Key、选择客户端并点击「开始安装」。八项本地网关回归全部通过后才发布。Actions 安装包和失败诊断保留三天，正式包可从 GitHub Releases 下载。
 
 | 客户端 | 验收平台 | 通过条件 |
 | --- | --- | --- |

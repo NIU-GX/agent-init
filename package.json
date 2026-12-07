@@ -13,6 +13,7 @@
     "openspec": "openspec",
     "check": "vue-tsc --noEmit",
     "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "test:installed": "python tests/desktop/windows_sandbox.py",
     "test:e2e": "playwright test"
   },
   "dependencies": {

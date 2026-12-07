@@ -7,10 +7,24 @@ on:
     tags: ['v*']
   workflow_dispatch:
     inputs:
+      platform:
+        description: 验收平台
+        type: choice
+        default: windows
+        options: [windows, macos, linux, all]
+      agent:
+        description: 验收客户端
+        type: choice
+        default: codex
+        options: [codex, claude, antigravity, all]
       live:
-        description: 使用真实 Token Matrix Key 验收三个客户端（消耗线上额度）
+        description: 使用真实 Token Matrix Key 验收所选客户端（消耗线上额度）
         type: boolean
         default: false
+
+concurrency:
+  group: desktop-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -36,18 +50,13 @@ jobs:
         run: |
           version=$(node --print "require('./src-tauri/tauri.conf.json').version")
           [[ "$GITHUB_REF_NAME" == "v$version" ]] || { echo "发布标签必须匹配桌面版本 v$version"; exit 1; }
-      - run: npm ci
-      - run: npm run build
-      - run: npm test
-      - run: npm run test:e2e -- --workers=2
-      - run: rustup default stable
-      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
-
       - name: 选择本次需要的安装包
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
         id: packages
         shell: python
         env:
-          LIVE: ${{ inputs.live && '1' || '0' }}
+          PLATFORM: ${{ inputs.platform || 'all' }}
+          AGENT: ${{ inputs.agent || 'all' }}
         run: |
           import json, os, sys
           sys.path.insert(0, "tests/desktop")
@@ -60,16 +69,19 @@ jobs:
               ("ubuntu-24.04", "x86_64-unknown-linux-gnu", "deb", "deb", True),
               ("ubuntu-24.04-arm", "aarch64-unknown-linux-gnu", "deb", "deb", False),
           ]
-          release = (os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" and os.environ["LIVE"] == "0") or os.environ["GITHUB_REF"].startswith("refs/tags/v")
+          release = os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF"].startswith("refs/tags/v")
           rows = []
           cases = []
           systems = {"windows-2022": ("windows", "x64"), "macos-15": ("macos", "arm64"), "ubuntu-24.04": ("linux", "x64")}
           for runner, target, bundle, ext, native in targets:
               base = dict(runner=runner, target=target, bundle=bundle, ext=ext)
               if native:
-                  rows.append(dict(base, flavor="test"))
                   system, arch = systems[runner]
+                  if os.environ["PLATFORM"] not in ("all", system):
+                      continue
                   for agent, (tool, _, _) in AGENTS.items():
+                      if os.environ["AGENT"] not in ("all", agent):
+                          continue
                       if agent == "codex" and system == "linux":
                           continue
                       kind = "desktop" if agent == "codex" else "cli"
@@ -79,15 +91,27 @@ jobs:
                       if not any((t["os"], t["arch"], t["kind"], t["product"]) == (system, arch, kind, product) for t in manifest["targets"]):
                           raise SystemExit(f"缺少验收目标：{agent} {system} {arch} {kind}")
                       host = "windows-2025" if agent == "codex" and system == "windows" else runner
-                      name = {"codex": ("Codex" if os.environ["LIVE"] == "1" else "Codex Desktop"), "claude": "Claude Code CLI"}.get(agent, tool)
+                      name = {"codex": "Codex Desktop", "claude": "Claude Code CLI"}.get(agent, tool)
                       cases.append(dict(agent=agent, name=name, runner=host, target=target))
+                  if any(case["target"] == target for case in cases):
+                      rows.append(dict(base, flavor="test"))
               if release:
                   rows.append(dict(base, flavor="release"))
+          if not cases:
+              raise SystemExit("所选平台与客户端没有受支持的安装验收组合")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               print("matrix=" + json.dumps(rows), file=output)
               print("cases=" + json.dumps(cases), file=output)
 
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      - run: npm run test:e2e -- --workers=2
+      - run: rustup default stable
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+
   package:
+    if: needs.verify.outputs.packages != ''
     name: 打包 ${{ matrix.flavor }} ${{ matrix.target }}
     needs: verify
     strategy:
@@ -120,9 +144,11 @@ jobs:
           name: ${{ matrix.flavor == 'test' && 'test-installer' || 'installer' }}-${{ matrix.target }}
           path: src-tauri/target/${{ matrix.target }}/release/bundle/${{ matrix.bundle }}/*.${{ matrix.ext }}
           if-no-files-found: error
+          retention-days: 3
           compression-level: 0
 
   installed:
+    if: needs.verify.outputs.cases != ''
     name: ${{ inputs.live && '真实 Key 线上验收' || '本地网关回归' }} ${{ matrix.name }} / ${{ matrix.runner }}
     needs: [verify, package]
     timeout-minutes: 30
@@ -234,7 +260,7 @@ jobs:
           name: desktop-diagnostics-${{ matrix.target }}-${{ matrix.agent }}
           path: desktop-diagnostics/
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 3
 
   release:
     name: 发布安装包

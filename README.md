@@ -44,7 +44,7 @@ npm run tauri build
 
 ### GitHub Actions 打包与发布
 
-推送到 `main` 或提交 Pull Request 时，GitHub Actions 会构建前端，运行 Node、Playwright 和 Rust 测试。在 GitHub 的 **Actions → 桌面端 CI/CD → Run workflow** 可以手动打包。测试通过后会构建以下六个安装包，在该次运行的 **Artifacts** 中按目标架构下载。
+提交 PR 或推送到 `main` 时，GitHub Actions 在 Windows 上构建前端并运行 Node、Playwright 和 Rust 测试。同一 PR 的新运行会取消旧运行。手动运行「桌面端 CI/CD」可按平台和客户端排查安装问题，操作见[测试规则](./TESTING.md)。推送版本标签时会构建以下六个正式安装包。
 
 | 系统 | 架构 | 安装包 |
 | --- | --- | --- |
@@ -52,16 +52,16 @@ npm run tauri build
 | macOS | Intel、Apple Silicon | 磁盘映像（`.dmg`） |
 | Linux | x64、ARM64 | Debian 包（`.deb`，在 Ubuntu 24.04 上构建） |
 
-安装助手运行时从 Token Matrix 获取 Skill，手动打包和标签发布均无需配置 Skill 地址、公钥或签名。工作流未配置 Windows 代码签名或 Apple 开发者签名与公证，系统可能显示发布者提示。
+安装助手运行时从 Token Matrix 获取 Skill，手动验收和标签发布均无需配置 Skill 地址、公钥或签名。工作流未配置 Windows 代码签名或 Apple 开发者签名与公证，系统可能显示发布者提示。
 
-将项目推送到 GitHub 后，给待发布的提交打标签并推送。标签为 `v` 加上 `src-tauri/tauri.conf.json` 中的版本号。以当前版本为例：
+将项目推送到 GitHub 后，给待发布的提交打标签并推送。标签为 `v` 加上 `src-tauri/tauri.conf.json` 中的版本号。例如，发布 0.1.0 时：
 
 ```sh
 git tag v0.1.0
 git push origin v0.1.0
 ```
 
-推送版本标签后，工作流会检查标签与应用版本。六个包全部构建并上传成功后，同名版本会出现在 **GitHub Releases** 中。
+推送版本标签后，工作流会检查标签与应用版本。六个正式包齐全且八项安装验收通过后，同名版本会出现在 **GitHub Releases** 中。
 
 ## OpenSpec 工作流
 
