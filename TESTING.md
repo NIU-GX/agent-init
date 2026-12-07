@@ -16,7 +16,7 @@ PR 和推送到 `main` 会在 Windows 上运行 `npm ci`、`npm run build`、`np
 
 在 Actions 的「桌面端 CI/CD」手动选择分支、平台和客户端。默认验收 Windows 上的 Codex Desktop，使用本地测试网关。可运行 `gh workflow run desktop.yml --ref <分支> -f platform=windows -f agent=codex`。两个选择都设为 `all` 可验收全部八项。Linux 支持 Claude Code 和 Antigravity。工作流先验证所选组合，再运行基础检查，并为每个选中的平台构建一个测试包。
 
-需要联调线上服务时，在仓库 Secrets 中配置具备模型目录、Pi 和所选客户端目标模型权限的 `TOKEN_MATRIX_E2E_KEY`，并勾选真实 Key 或传 `-f live=true`。Codex 的线上目录也必须提供桌面安装目标，验收会检查安装记录、同包运行时探针和可见主窗口。每项线上验收消耗模型额度，使用公网 DNS 和正常 HTTPS 信任链。只有验收步骤读取 Key，线上模式不上传诊断文件。
+需要联调线上服务时，在仓库 Secrets 中配置具备模型目录、Pi 和所选客户端目标模型权限的 `TOKEN_MATRIX_E2E_KEY`，并勾选真实 Key 或传 `-f live=true`。Codex 的线上目录也必须提供桌面安装目标，验收会检查安装记录、同包运行时探针和可见主窗口。每项线上验收消耗模型额度，使用公网 DNS 和正常 HTTPS 信任链。线上模式先用该 Key 读取模型目录，再为目录中支持所选工具的渠道打包和验收。缺少的渠道列在 Actions 摘要中并跳过；全部缺少时只运行基础检查。目录请求失败、已选渠道的安装或调用失败仍会使 CI 失败。线上模式不上传诊断文件。
 
 ### 标签发布与安装验收
 
