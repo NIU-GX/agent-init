@@ -6,6 +6,7 @@
   "permissions": [
     "core:default",
     "clipboard-manager:allow-read-text",
+    "deep-link:allow-get-current",
     "dialog:allow-confirm",
     "allow-setup-execute"
   ]

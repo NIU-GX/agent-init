@@ -226,6 +226,8 @@ jobs:
           app="/Applications/Token Matrix.app"
           ditto "$mount/Token Matrix.app" "$app"
           hdiutil detach "$mount"
+          # 未完整签名的应用从浏览器下载后会被 macOS 判为「已损坏」，这里确认整个包的 ad-hoc 签名有效。
+          codesign --verify --deep --strict "$app"
           exe=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Contents/Info.plist")
           echo "DESKTOP_EXECUTABLE=$app/Contents/MacOS/$exe" >> "$GITHUB_ENV"
       - name: 安装 Linux 应用、虚拟显示器和密钥库

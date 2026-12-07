@@ -21,7 +21,7 @@ async function desktop(page: Page, firstError?: string, delayed: string[] = [], 
         }
         switch (action.type) {
           case "connect": {
-            if (action.key === "invalid") throw "invalidKey";
+            if (action.key === "invalid" || action.key === "invalid-key-1") throw "invalidKey";
             if (action.key === "example-key") sessionStorage.setItem("fixture-profile", "all");
             if (action.key === "new-example-key") sessionStorage.setItem("fixture-profile", "gemini");
             const profile = sessionStorage.getItem("fixture-profile");
@@ -431,4 +431,58 @@ test("受管理升级显示真实下载进度，取消等待期间继续读取�
   await page.evaluate(() => Reflect.get(window, "finishCancel")());
   await expect(page.getByRole("heading", { name: "已取消" })).toBeVisible();
   await expect(page.getByRole("button", { name: "重试" })).toBeEnabled();
+});
+
+async function importLinks(page: Page, launch: string[] | null) {
+  await page.addInitScript(launch => {
+    type Callback = (event: unknown) => void;
+    const state = window as unknown as Record<string, unknown> & {
+      __TAURI_INTERNALS__: { invoke: (command: string, args: Record<string, unknown>) => Promise<unknown>; transformCallback?: (cb: Callback) => number };
+    };
+    const internals = state.__TAURI_INTERNALS__;
+    const invoke = internals.invoke;
+    const callbacks = new Map<number, Callback>();
+    internals.transformCallback = cb => { callbacks.set(callbacks.size + 1, cb); return callbacks.size; };
+    internals.invoke = async (command, args) => {
+      if (command === "plugin:deep-link|get_current") return launch;
+      if (command === "plugin:event|listen") {
+        const handler = callbacks.get(args.handler as number)!;
+        state.openUrls = (urls: string[]) => handler({ event: args.event, id: 1, payload: urls });
+        return 1;
+      }
+      if (command === "plugin:event|unlisten") return null;
+      return invoke(command, args);
+    };
+  }, launch);
+}
+
+test("导入链接打开助手时自动连接，已连接时确认后才替换，其他链接忽略", async ({ page }) => {
+  await desktop(page);
+  await importLinks(page, ["tokenmatrix://connect?key=example-key"]);
+  await page.goto("/");
+  await expect(page.locator(".platform-card")).toHaveCount(3);
+
+  const open = (url: string) => page.evaluate(url => (window as unknown as { openUrls: (u: string[]) => void }).openUrls([url]), url);
+  await open("tokenmatrix://other?key=new-example-key");
+  await open("https://example.com/?key=new-example-key");
+  await open("tokenmatrix://connect?key=short");
+  page.once("dialog", dialog => dialog.dismiss());
+  await open("tokenmatrix://connect?key=new-example-key");
+  await expect(page.locator(".platform-card")).toHaveCount(3);
+
+  page.once("dialog", dialog => {
+    expect(dialog.message()).toContain("替换当前连接");
+    void dialog.accept();
+  });
+  await open("tokenmatrix://connect?key=new-example-key");
+  await expect(page.locator(".platform-card")).toHaveCount(1);
+  await expect(page.locator(".platform-name")).toHaveText("Gemini");
+});
+
+test("导入无效密钥时停在密钥页并显示原因", async ({ page }) => {
+  await desktop(page);
+  await importLinks(page, ["tokenmatrix://connect?key=invalid-key-1"]);
+  await page.goto("/");
+  await expect(page.getByRole("alert")).toContainText("密钥无效");
+  await expect(page.getByLabel("API Key", { exact: true })).toHaveValue("invalid-key-1");
 });

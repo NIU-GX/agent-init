@@ -31,12 +31,28 @@ pub fn run() {
         std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
     let builder = tauri::Builder::default();
+    // Registered first: a second launch, which is how Windows and Linux deliver an import link,
+    // hands the link to the open window instead of starting another one.
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+    }));
     #[cfg(feature = "desktop-e2e")]
     let builder = builder.plugin(desktop_ci::plugin());
     builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_deep_link::init())
         .setup(|app| {
+            // Installers register the link scheme; a development build registers itself.
+            #[cfg(all(debug_assertions, any(windows, target_os = "linux")))]
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                let _ = app.deep_link().register_all();
+            }
             app.manage(setup::Setup::new(
                 app.path().app_data_dir()?,
                 app.path().resource_dir()?,
