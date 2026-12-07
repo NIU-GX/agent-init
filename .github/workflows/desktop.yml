@@ -50,11 +50,19 @@ jobs:
         run: |
           version=$(node --print "require('./src-tauri/tauri.conf.json').version")
           [[ "$GITHUB_REF_NAME" == "v$version" ]] || { echo "发布标签必须匹配桌面版本 v$version"; exit 1; }
+      - name: 查询测试 Key 可用的线上渠道
+        if: github.event_name == 'workflow_dispatch' && inputs.live
+        id: channels
+        shell: bash
+        env:
+          TOKEN_MATRIX_E2E_KEY: ${{ secrets.TOKEN_MATRIX_E2E_KEY }}
+        run: node tests/desktop/live-channels.mjs
       - name: 选择本次需要的安装包
         if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
         id: packages
         shell: python
         env:
+          LIVE_CATALOG: ${{ !inputs.live && 'null' || steps.channels.outputs.catalog }}
           PLATFORM: ${{ inputs.platform || 'all' }}
           AGENT: ${{ inputs.agent || 'all' }}
         run: |
@@ -70,6 +78,8 @@ jobs:
               ("ubuntu-24.04-arm", "aarch64-unknown-linux-gnu", "deb", "deb", False),
           ]
           release = os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF"].startswith("refs/tags/v")
+          catalog = json.loads(os.environ["LIVE_CATALOG"])
+          skipped = []
           rows = []
           cases = []
           systems = {"windows-2022": ("windows", "x64"), "macos-15": ("macos", "arm64"), "ubuntu-24.04": ("linux", "x64")}
@@ -79,10 +89,13 @@ jobs:
                   system, arch = systems[runner]
                   if os.environ["PLATFORM"] not in ("all", system):
                       continue
-                  for agent, (tool, _, _) in AGENTS.items():
+                  for agent, (tool, family, _) in AGENTS.items():
                       if os.environ["AGENT"] not in ("all", agent):
                           continue
                       if agent == "codex" and system == "linux":
+                          continue
+                      if catalog is not None and tool.lower() not in catalog.get(family, []):
+                          skipped.append(f"- {system} / {tool} 跳过，模型目录未提供此渠道。")
                           continue
                       kind = "desktop" if agent == "codex" else "cli"
                       skill, product = {"codex": ("codex", "codex-desktop"), "claude": ("claude", "claude-code"),
@@ -97,11 +110,15 @@ jobs:
                       rows.append(dict(base, flavor="test"))
               if release:
                   rows.append(dict(base, flavor="release"))
-          if not cases:
+          if skipped:
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  print("### 线上验收跳过的渠道\n", *skipped, sep="\n", file=summary)
+          if not cases and not skipped:
               raise SystemExit("所选平台与客户端没有受支持的安装验收组合")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              print("matrix=" + json.dumps(rows), file=output)
-              print("cases=" + json.dumps(cases), file=output)
+              if cases:
+                  print("matrix=" + json.dumps(rows), file=output)
+                  print("cases=" + json.dumps(cases), file=output)
 
       - run: npm ci
       - run: npm run build
