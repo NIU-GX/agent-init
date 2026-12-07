@@ -1,4 +1,5 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 
 export interface Platform {
   id: string;
@@ -66,6 +67,37 @@ export const setup = {
   restoreConfig: (platform: string) => request<void>({ type: "restoreConfig", platform }),
   forgetInstallation: (platform: string) => request<void>({ type: "forgetInstallation", platform }),
 };
+
+// Key carried by an import link (tokenmatrix://connect?key=...), or null for any other link.
+export function importedKey(url: string): string | null {
+  try {
+    const link = new URL(url);
+    if (link.protocol !== "tokenmatrix:" || link.hostname !== "connect") return null;
+    const key = link.searchParams.get("key")?.trim() ?? "";
+    return /^[\x21-\x7e]{8,4096}$/.test(key) ? key : null;
+  } catch {
+    return null;
+  }
+}
+
+// Calls handle with the key of the link that opened the app and of every later import link.
+// Returns the function that stops listening.
+export async function watchImports(handle: (key: string) => void): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const deliver = (urls: string[] | null) => {
+    for (const url of urls ?? []) {
+      const key = importedKey(url);
+      if (key) handle(key);
+    }
+  };
+  try {
+    const stop = await onOpenUrl(deliver);
+    deliver(await getCurrent());
+    return stop;
+  } catch {
+    return () => {};
+  }
+}
 
 const messages: Record<string, string> = {
   restoreConflict: "配置或备份已变化，无法安全还原。请核对客户端配置后重试。",

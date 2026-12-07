@@ -111,6 +111,10 @@ Skill 请求携带与模型列表相同的 `Authorization: Bearer <Key>`。接�
 
 「删除安装记录」会清除助手记住的启动入口，保留软件和配置备份。「还原连接配置」会恢复助手保存的原配置，并清除此客户端的助手密钥和安装记录。遇到后续编辑与备份冲突时，界面会提示核对配置。旧版本缺少安装记录的客户端，需要先完成一次验证；旧版本没有保存的原配置无法追溯。
 
+### 一键导入
+
+安装后，系统会把 `tokenmatrix://` 链接交给安装助手。网页上的 `tokenmatrix://connect?key=<URL 编码的 API Key>` 链接会打开助手并带入这把 Key：未连接时直接验证并连接；已连接时先确认是否替换，取消则保持原连接。验证失败时停在密钥页并显示原因，原密钥保留。其他 `tokenmatrix://` 链接和格式不对的 Key 会被忽略。助手已在运行时，Windows 和 Linux 上再次打开链接会交给现有窗口（单实例），不会再开一个。链接只在本机传递，不会把 Key 发到网络上。
+
 ## 验证
 
 Antigravity CLI 使用 Gemini API Key 模式。安装 Skill 在 `~/.gemini/antigravity-cli/settings.json` 设置 `modelProvider` 为 `gemini`，用 `GOOGLE_GEMINI_BASE_URL` 和 `GEMINI_API_KEY` 提供 Token Matrix 连接。Windows 将两项值写入用户环境，macOS 和 Linux 由当前 shell 的启动文件从权限为 `0600` 的文件读取。验证模型回复后迁移旧启动脚本。重新打开终端应用即可运行原生 `agy`，使用 `agy --model gemini-api://<模型调用名>` 指定已验证的模型。安装助手打开客户端时会自动带上这个参数。[配置方式参考](https://docs.aicentos.com/clients/antigravity-cli)

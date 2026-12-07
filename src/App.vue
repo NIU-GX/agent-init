@@ -9,7 +9,7 @@ import { readText } from "@tauri-apps/plugin-clipboard-manager";
 import codexCover from "./assets/platforms/codex.webp";
 import claudeCover from "./assets/platforms/claude.webp";
 import geminiCover from "./assets/platforms/gemini.webp";
-import { describeError, phases, setup, type Platform, type SetupTask } from "./setup";
+import { describeError, phases, setup, watchImports, type Platform, type SetupTask } from "./setup";
 import "./style.css";
 
 const desktop = setup.desktop();
@@ -126,8 +126,32 @@ function submitKey() {
   if (value) void run("connect", () => connect(value));
 }
 
-onMounted(() => { if (desktop) void restore(); });
-onUnmounted(() => { active = false; clearTimeout(timer); });
+// Key from an import link, used once the window is idle.
+const importedKey = ref<string | null>(null);
+let stopImports = () => {};
+watch([importedKey, busy, catalogLoading], () => {
+  if (importedKey.value && !busy.value && !catalogLoading.value) void applyImportedKey();
+});
+
+async function applyImportedKey() {
+  const value = importedKey.value;
+  importedKey.value = null;
+  if (!value) return;
+  if (connected.value && !await window.confirm("用链接中的 API Key 替换当前连接？")) return;
+  await back();
+  editingKey.value = true;
+  key.value = value;
+  await run("connect", () => connect(value));
+}
+
+onMounted(async () => {
+  if (!desktop) return;
+  void restore();
+  const stop = await watchImports(value => { importedKey.value = value; });
+  if (active) stopImports = stop;
+  else stop();
+});
+onUnmounted(() => { active = false; clearTimeout(timer); stopImports(); });
 
 function setTask(next: SetupTask | null) {
   clearTimeout(timer);
