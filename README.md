@@ -52,7 +52,7 @@ npm run tauri build
 | macOS | Intel、Apple Silicon | 磁盘映像（`.dmg`） |
 | Linux | x64、ARM64 | Debian 包（`.deb`，在 Ubuntu 24.04 上构建） |
 
-安装助手运行时从 Token Matrix 获取 Skill，手动验收和标签发布均无需配置 Skill 地址、公钥或签名。工作流未配置 Windows 代码签名或 Apple 开发者签名与公证，系统可能显示发布者提示。
+安装助手运行时从 Token Matrix 获取 Skill，手动验收和标签发布均无需配置 Skill 地址、公钥或签名。工作流未配置 Windows 代码签名或 Apple 开发者签名与公证，系统可能显示发布者提示。macOS 包使用 ad-hoc 签名（`bundle.macOS.signingIdentity` 为 `-`），保证整个应用的签名完整：否则从浏览器下载后会被提示「已损坏」，而不是可以在「隐私与安全性」里放行的「无法验证开发者」。
 
 将项目推送到 GitHub 后，给待发布的提交打标签并推送。标签为 `v` 加上 `src-tauri/tauri.conf.json` 中的版本号。例如，发布 0.1.0 时：
 
