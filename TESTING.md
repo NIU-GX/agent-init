@@ -20,7 +20,7 @@ PR 和推送到 `main` 会在 Windows 上运行 `npm ci`、`npm run build`、`np
 
 ### 标签发布与安装验收
 
-推送匹配桌面版本的 `v*` 标签后，工作流构建三个原生测试包和六个正式包。每个受支持的客户端与系统组合使用独立的临时运行机，安装 NSIS、DMG 或 DEB，在真实 WebView 输入测试 Key、选择客户端并点击「开始安装」。八项本地网关回归全部通过后才发布。Actions 安装包和失败诊断保留三天，正式包可从 GitHub Releases 下载。
+在「桌面端 CI/CD」对待发布提交选择全部平台和客户端，使用本地网关或真实 Key 完成八项安装验收。推送匹配桌面版本的标签，或在「发布桌面安装包」选择 `main` 并输入已有标签。发布工作流验证标签所指提交与验收记录的 SHA 一致，再构建六个正式包并发布。Actions 安装包和失败诊断保留三天，发布门槛只读取成功任务记录。
 
 | 客户端 | 验收平台 | 通过条件 |
 | --- | --- | --- |
@@ -30,7 +30,7 @@ PR 和推送到 `main` 会在 Windows 上运行 `npm ci`、`npm run build`、`np
 
 Codex Desktop 的开发清单目前只提供 Windows 和 macOS 目标。Windows 任务使用带 WinGet 的 Windows Server 2025 runner。商店安装失败或渠道版本与清单不符会导致该项失败，可在 `codex-install.log` 查看渠道输出。
 
-本地 HTTPS 网关提供测试 Key 对应的模型目录、Pi 工具调用回复和客户端协议回复。测试网关从仓库读取单文件 Skill，通过发布版使用的 HTTPS 接口返回其完整 Markdown。CLI 制品从清单中的地址下载并校验。八项验收独立报告结果，失败时可从 Actions 的 `desktop-diagnostics` 制品查看界面状态、截图和日志。测试包启用 `desktop-e2e` Cargo feature 以信任一次性测试证书并操作 WebView。发布标签仍会构建六个标准安装包，全部八项通过后才发布。
+本地 HTTPS 网关提供测试 Key 对应的模型目录、Pi 工具调用回复和客户端协议回复。测试网关从仓库读取单文件 Skill，通过发布版使用的 HTTPS 接口返回其完整 Markdown。CLI 制品从清单中的地址下载并校验。八项验收独立报告结果，失败时可从 Actions 的 `desktop-diagnostics` 制品查看界面状态、截图和日志。测试包启用 `desktop-e2e` Cargo feature 以信任一次性测试证书并操作 WebView。
 
 需要联调三个线上 Skill 接口时，先在桌面端连接有对应权限的 API Key，设置 `AGENT_INIT_LIVE_SETUP=1`，运行 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib setup::catalog::remote::tests::live_setup_with_saved_connection -- --ignored --exact --nocapture`。该测试只读取清单并验证本机的目标选择。
 
