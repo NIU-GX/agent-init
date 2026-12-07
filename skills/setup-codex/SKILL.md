@@ -59,15 +59,15 @@ description: 按本机发布记录准备包含 Codex 的 OpenAI 桌面应用，�
       "arch": "x64",
       "kind": "desktop",
       "product": "codex-desktop",
-      "version": "26.1123.13983",
+      "version": "26.1201.5006",
       "adapter": "codex-desktop-responses",
       "connection": {
         "baseUrl": "https://token-matrix.com",
         "protocol": "responses"
       },
       "lifecycle": {
-        "minimum": "26.1123.13983",
-        "maximum": "26.1123.13983",
+        "minimum": "26.1201.5006",
+        "maximum": "26.1201.5006",
         "channels": [
           "msstore"
         ],
@@ -109,15 +109,15 @@ description: 按本机发布记录准备包含 Codex 的 OpenAI 桌面应用，�
       "arch": "x64",
       "kind": "desktop",
       "product": "codex-desktop",
-      "version": "26.1123.101703",
+      "version": "26.1201.41126",
       "adapter": "codex-desktop-responses",
       "connection": {
         "baseUrl": "https://token-matrix.com",
         "protocol": "responses"
       },
       "lifecycle": {
-        "minimum": "26.1123.101703",
-        "maximum": "26.1123.101703",
+        "minimum": "26.1201.41126",
+        "maximum": "26.1201.41126",
         "channels": [
           "homebrew"
         ],
@@ -134,15 +134,15 @@ description: 按本机发布记录准备包含 Codex 的 OpenAI 桌面应用，�
       "arch": "arm64",
       "kind": "desktop",
       "product": "codex-desktop",
-      "version": "26.1123.101703",
+      "version": "26.1201.41126",
       "adapter": "codex-desktop-responses",
       "connection": {
         "baseUrl": "https://token-matrix.com",
         "protocol": "responses"
       },
       "lifecycle": {
-        "minimum": "26.1123.101703",
-        "maximum": "26.1123.101703",
+        "minimum": "26.1201.41126",
+        "maximum": "26.1201.41126",
         "channels": [
           "homebrew"
         ],

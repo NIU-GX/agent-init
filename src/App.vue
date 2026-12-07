@@ -356,7 +356,7 @@ function cancelReplace() {
       <section v-else-if="!selected" aria-label="平台目录">
         <div ref="cards" class="platforms" :aria-busy="catalogLoading">
           <button v-for="platform in platforms" :key="platform.family" class="platform-card"
-            :data-platform="platform.id" :data-family="platform.family"
+            :data-platform="platform.id" :data-family="platform.family" :data-kind="platform.kind"
             :disabled="catalogLoading" @click="select(platform)">
             <span class="platform-art" aria-hidden="true">
               <img v-if="covers[platform.family]" :src="covers[platform.family]" alt="" width="720" height="489" />
