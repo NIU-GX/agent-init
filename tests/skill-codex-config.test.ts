@@ -10,7 +10,7 @@ import { parseSkill } from '../scripts/package-skills.mjs';
 test('已安装 Codex 按字段覆盖旧配置，重配可重入，还原保留用户后续编辑', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'codex merge '));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const { instructions } = parseSkill(await readFile(new URL('../skills/setup-codex/SKILL.md', import.meta.url), 'utf8'));
+  const { instructions } = parseSkill(await readFile(new URL('./fixtures/legacy-skills/setup-codex/SKILL.md', import.meta.url), 'utf8'));
   const recipe = instructions.replaceAll('\r\n', '\n').match(/^```python\n# codex_toml\.py\n([\s\S]*?)\n```$/m);
   assert.ok(recipe);
   const program = join(dir, 'exercise.py');

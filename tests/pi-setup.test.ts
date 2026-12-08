@@ -3,6 +3,17 @@ import test from "node:test";
 import { execute, shell } from "../src-tauri/resources/pi/setup/setup-runtime.mjs";
 import { catalogError, discoverPlatforms, rankModels } from "../src-tauri/resources/pi/setup/bootstrap.mjs";
 
+test("Pi honors a configured catalog ID or runtime model", () => {
+  const rows = [
+    { id: "gpt-9", family: "gpt", tools: ["Codex"] },
+    { id: "balanced", model: "vendor/gpt-8", family: "gpt", tools: ["Codex"] },
+  ];
+  for (const id of ["balanced", "vendor/gpt-8"]) {
+    assert.deepEqual(rankModels(rows, "Codex", "gpt", id).startup.map(c => c.model), ["vendor/gpt-8", "gpt-9"]);
+  }
+  assert.deepEqual(rankModels(rows, "Codex", "gpt", "missing").startup.map(c => c.model), ["gpt-9", "vendor/gpt-8"]);
+});
+
 test("模型目录把额度用完与其他 HTTP 400 区分开", () => {
   assert.equal(catalogError(400, "当前 API Key 的额度已用完"), "probeQuota");
   assert.equal(catalogError(400, "无效请求"), "network");

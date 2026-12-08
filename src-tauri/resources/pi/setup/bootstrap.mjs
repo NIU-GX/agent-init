@@ -1,3 +1,4 @@
+import piConfig from "./pi-config.json" with { type: "json" };
 import { pathToFileURL } from "node:url";
 
 const protocols = new Map([
@@ -139,7 +140,7 @@ export function discoverPlatforms(rows) {
   return modelFamilies(parseModels(rows));
 }
 
-export function rankModels(rows, tool, family) {
+export function rankModels(rows, tool, family, configuredModel = piConfig.model) {
   const models = parseModels(rows);
   const group = modelFamilies(models).find((g) => g.family === family);
   if (!group || !tool) throw Error("noClientModel");
@@ -151,10 +152,12 @@ export function rankModels(rows, tool, family) {
     const [api, source] = connection(c);
     return { ...c, api, source, version: version(c.model) };
   });
+  const selected = configuredModel.trim();
+  pool = pool.filter((c) => c.api);
   const startup = [];
   while (pool.length && startup.length < 3) {
-    let choices = newest(pool.filter((c) => c.api));
-    if (!choices.length) break;
+    const preferred = pool.filter((c) => c.model === selected || c.id === selected);
+    let choices = newest(preferred.length ? preferred : pool);
     const versions = new Map();
     for (const { version: v } of choices)
       if (v && (!versions.has(v[0]) || v[1] > versions.get(v[0]))) versions.set(...v);

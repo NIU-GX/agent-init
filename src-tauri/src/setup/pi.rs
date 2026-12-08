@@ -321,6 +321,10 @@ fn rpc_command(
             "XDG_CONFIG_HOME",
             "XDG_RUNTIME_DIR",
             "DBUS_SESSION_BUS_ADDRESS",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
             "CODEX_HOME",
             "CLAUDE_CONFIG_DIR",
             "GEMINI_CLI_HOME",
@@ -415,6 +419,7 @@ pub(super) async fn run_skill(job: &Job, key: &str) -> Result<()> {
             key,
             &job.log,
             Some(job),
+            None,
         )
         .await;
         match result {
@@ -523,12 +528,12 @@ pub(super) async fn manage(
     fs::create_dir(dir.join("agent"))
         .and_then(|_| fs::write(dir.join("agent/models.json"), config.to_string()))
         .map_err(|_| "piWorkspace")?;
-    execute_skill(binary, dir, &instructions, context, key, log, None)
+    execute_skill(binary, dir, &instructions, context, key, log, None, None)
         .await
         .map(|_| ())
 }
 
-async fn execute_skill(
+pub(super) async fn execute_skill(
     binary: &Path,
     dir: &Path,
     instructions: &str,
@@ -536,6 +541,7 @@ async fn execute_skill(
     key: &str,
     log: &Diagnostics,
     job: Option<&Job>,
+    progress: Option<&super::suite::Progress>,
 ) -> Result<Value> {
     let skill_file = dir.join("active-skill").join("SKILL.md");
     fs::create_dir_all(skill_file.parent().ok_or("piWorkspace")?)
@@ -602,8 +608,15 @@ async fn execute_skill(
     tokio::pin!(cancelled);
     let mut proofs = Vec::new();
     let mut calls = 0;
+    let mut inference_failure = None;
+    let mut turn_started = Instant::now();
     let mut active_calls = std::collections::HashMap::new();
-    let task_id = job.map_or("manage", |j| j.id.as_str());
+    let mut script_writes = std::collections::HashMap::new();
+    let mut published_script = None;
+    let task_id = job
+        .map(|j| j.id.as_str())
+        .or_else(|| progress.map(|p| p.id.as_str()))
+        .unwrap_or("manage");
     loop {
         let event = tokio::select! {
             event = read_event(&mut reader) => event?,
@@ -618,7 +631,25 @@ async fn execute_skill(
         let call_id = event["toolCallId"].as_str().unwrap_or("");
         let detail = &event["result"]["details"];
         match event["type"].as_str() {
+            Some("turn_start") => {
+                turn_started = Instant::now();
+                if let Some(p) = progress {
+                    p.event("Pi 正在根据上一步结果选择操作".into());
+                }
+            }
+            Some("auto_retry_start") => {
+                if let Some(p) = progress {
+                    p.event(format!(
+                        "模型请求重试，第 {} 次，等待 {} ms",
+                        event["attempt"].as_u64().unwrap_or(1),
+                        event["delayMs"].as_u64().unwrap_or(0)
+                    ));
+                }
+            }
             Some("tool_execution_start") => {
+                if let Some(p) = progress {
+                    p.tool_started(tool);
+                }
                 calls += 1;
                 if calls > 240 {
                     abort_rpc(&mut stdin, &mut reader).await;
@@ -643,7 +674,32 @@ async fn execute_skill(
                 } else {
                     String::new()
                 };
-                active_calls.insert(call_id.to_owned(), (calls, Instant::now()));
+                let label = match (tool, event["args"]["purpose"].as_str()) {
+                    ("run_command", Some("discover")) => "检查本机安装入口",
+                    ("run_command", Some("checkDigest")) => "校验安装包摘要",
+                    ("run_command", Some("checkVersion")) => "读取实际版本",
+                    ("run_command", Some("download")) => "下载官方制品",
+                    ("run_command", Some("install")) => "执行安装",
+                    ("run_command", Some("probe")) => "验证客户端连接",
+                    ("run_command", _) => "执行本机命令",
+                    ("read", _) => "读取安装说明和任务参数",
+                    ("write" | "edit", _) => "写入安装文件",
+                    ("setup_progress", _) => "更新安装阶段",
+                    _ => "处理工具结果",
+                };
+                if let Some(j) = job {
+                    j.activity(label, false, false);
+                }
+                if let Some(p) = progress {
+                    p.event(format!("调用 #{calls} · {label}"));
+                }
+                if tool == "write"
+                    && let Some(content) =
+                        job.and_then(|j| super::skill_state::script_write(j, &event["args"]))
+                {
+                    script_writes.insert(call_id.to_owned(), content);
+                }
+                active_calls.insert(call_id.to_owned(), (calls, Instant::now(), label));
                 log.write(
                     "INFO",
                     "skill.tool",
@@ -669,7 +725,22 @@ async fn execute_skill(
                     "INFO"
                 };
                 let call = timing
-                    .map(|(index, started)| {
+                    .map(|(index, started, label)| {
+                        if let Some(j) = job {
+                            j.activity(label, true, level == "WARN");
+                        }
+                        if let Some(p) = progress {
+                            p.event(format!(
+                                "调用 #{index} · {label} · {}（{} ms{}）",
+                                if level == "WARN" {
+                                    "未完成"
+                                } else {
+                                    "完成"
+                                },
+                                started.elapsed().as_millis(),
+                                exit.map_or(String::new(), |n| format!("，退出码 {n}"))
+                            ));
+                        }
                         format!("调用#{index}，耗时={}ms", started.elapsed().as_millis())
                     })
                     .unwrap_or_else(|| "缺少开始事件".into());
@@ -708,10 +779,20 @@ async fn execute_skill(
                     }
                     return Err(code);
                 }
+                let written = script_writes.remove(call_id);
                 if failed {
                     continue;
                 }
 
+                if let Some(written) = written {
+                    if published_script
+                        .as_ref()
+                        .is_some_and(|previous| previous != &written)
+                    {
+                        return Err("recoveryScriptChanged");
+                    }
+                    published_script = Some(written);
+                }
                 if let Some(job) = job {
                     if matches!(name, "write" | "edit" | "run_command") {
                         super::skill_state::checkpoint_if_present(job)?;
@@ -727,6 +808,16 @@ async fn execute_skill(
                         }
                     }
                     "setup_progress" => {
+                        if let Some(p) = progress {
+                            let stage = match detail["phase"].as_str() {
+                                Some("detect") => "检查设备",
+                                Some("download") => "准备下载安装包",
+                                Some("install") => "安装程序",
+                                Some("verify") => "核验安装入口",
+                                _ => "处理中",
+                            };
+                            p.event(format!("Pi 报告 · {stage}"));
+                        }
                         if let Some(j) = job {
                             j.progress(
                                 detail["phase"].as_str().unwrap_or(""),
@@ -742,21 +833,42 @@ async fn execute_skill(
             Some("message_end") if event["message"]["stopReason"] == "error" => {
                 let (status, category) =
                     error_hints(event["message"]["errorMessage"].as_str().unwrap_or(""));
+                let http = status
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "未提供".into());
+                let detail = format!(
+                    "模型请求失败 · {category} · HTTP {http} · 耗时 {} 秒",
+                    turn_started.elapsed().as_secs()
+                );
                 log.write(
                     "WARN",
                     "skill.inference",
-                    format_args!("模型请求失败，状态={status:?}，分类={category}"),
+                    format_args!("任务={task_id}，{detail}"),
                 );
-                return Err(match status {
-                    Some(401) => "probeAuth",
-                    Some(402) => "probeQuota",
-                    Some(429) => "rateLimited",
+                if let Some(p) = progress {
+                    p.event(detail);
+                }
+                // message_end 结束的是一次模型请求，Pi 随后可能在同一会话内退避重试。
+                inference_failure = Some(match (status, category) {
+                    (Some(402), _) | (_, "额度不足") => "probeQuota",
+                    (Some(401), _) | (_, "密钥无效") => "invalidKey",
+                    (Some(403), _) => "probePermission",
+                    (Some(429), _) | (_, "请求受限") => "rateLimited",
+                    (Some(408 | 504), _) | (_, "请求超时") => "piInferenceTimeout",
+                    (_, "连接中断") => "network",
+                    (Some(500..=599), _) | (_, "模型通道不可用") => "piUpstream",
                     _ => "piInference",
                 });
+            }
+            Some("message_end") if event["message"]["role"] == "assistant" => {
+                inference_failure = None;
             }
             Some("agent_settled") => {
                 if event["aborted"] == true {
                     return Err("cancelled");
+                }
+                if let Some(code) = inference_failure {
+                    return Err(code);
                 }
                 let result = read_json(&result_path)?;
                 if result["challenge"] != challenge {
@@ -906,8 +1018,20 @@ pub(super) fn error_hints(message: &str) -> (Option<u16>, &'static str) {
         "模型通道不可用"
     } else if text.contains("invalid_api_key") {
         "密钥无效"
-    } else if text.contains("timed out") || text.contains("etimedout") {
+    } else if text.contains("timed out") || text.contains("timeout") || text.contains("etimedout") {
         "请求超时"
+    } else if [
+        "econnreset",
+        "connection reset",
+        "connection error",
+        "socket hang up",
+        "fetch failed",
+        "connection terminated",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+    {
+        "连接中断"
     } else {
         "未识别具体原因"
     };

@@ -13,7 +13,7 @@ for (const [skill, filename] of [['claude', 'settings.json'], ['codex', 'config.
   test(`${skill} 发布正文的备份命令可还原本轮字节并拒绝损坏的原件`, async t => {
     const root = await mkdtemp(join(tmpdir(), 'skill snapshot '));
     t.after(() => rm(root, { recursive: true, force: true }));
-    const { instructions } = parseSkill(await readFile(new URL(`../skills/setup-${skill}/SKILL.md`, import.meta.url), 'utf8'));
+    const { instructions } = parseSkill(await readFile(new URL(`./fixtures/legacy-skills/setup-${skill}/SKILL.md`, import.meta.url), 'utf8'));
     const windows = process.platform === 'win32';
     const recipe = instructions.replaceAll('\r\n', '\n').match(windows
       ? /```powershell\n(function Copy-VerifiedSnapshot[\s\S]*?)\n```/
@@ -57,7 +57,7 @@ for (const [skill, filename] of [['claude', 'settings.json'], ['codex', 'config.
 test('Codex 在含继承读取权限的目录中私有备份、发布并恢复原文件权限', { skip: process.platform !== 'win32' }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'codex acl '));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const { instructions } = parseSkill(await readFile(new URL('../skills/setup-codex/SKILL.md', import.meta.url), 'utf8'));
+  const { instructions } = parseSkill(await readFile(new URL('./fixtures/legacy-skills/setup-codex/SKILL.md', import.meta.url), 'utf8'));
   const block = instructions.replaceAll('\r\n', '\n').match(/```powershell\n(function Copy-VerifiedSnapshot[\s\S]*?)\n```/);
   assert.ok(block);
   const script = join(root, 'exercise.ps1');

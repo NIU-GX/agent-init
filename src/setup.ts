@@ -16,7 +16,21 @@ export interface Platform {
   unavailableReason?: string | null;
 }
 
+export interface SuiteRow {
+  id: string;
+  name: string;
+  status: "pending" | "running" | "prepared" | "waiting" | "ready" | "failed";
+  message: string;
+}
+export interface SuiteState {
+  rows: SuiteRow[];
+  running: boolean;
+  revision: number;
+  startedAt: number;
+  events: string[];
+}
 export interface Catalog {
+  suite?: SuiteState;
   platforms: Platform[];
   message?: string;
   canRetry?: boolean;
@@ -36,6 +50,7 @@ export interface SetupTask {
   status: "running" | "failed" | "cancelled" | "ready";
   phase: typeof phases[number]["id"] | "upgrade";
   message: string;
+  activity?: string | null;
   preparation?: "reuse" | "upgrade" | "install";
   installed: boolean;
   canRetry: boolean;
@@ -50,6 +65,11 @@ function request<T>(action: object): Promise<T> {
 }
 
 export const setup = {
+  suiteRun: (retry = true) => request<SuiteState>({ type: "suiteRun", retry }),
+  suiteStatus: () => request<SuiteState>({ type: "suiteStatus" }),
+  suiteConfirm: (component: string) => request<SuiteState>({ type: "suiteConfirm", component }),
+  suiteOpen: (component: string) => request<void>({ type: "suiteOpen", component }),
+  suiteImport: (component: string) => request<SuiteState>({ type: "suiteImport", component }),
   logPath: () => request<string>({ type: "logPath" }),
   sendFeedback: (report: { platform: string | null; family?: string | null; categories: string[]; description: string; stage: string; elapsedSeconds: number | null }) =>
     request<string>({ type: "sendFeedback", ...report }),
@@ -100,6 +120,8 @@ export async function watchImports(handle: (key: string) => void): Promise<() =>
 }
 
 const messages: Record<string, string> = {
+  upgradeRequired: "当前版本低于最低要求，请通过原安装渠道完成升级后重试。",
+  clientVersionFailed: "无法核实实际安装版本，请检查原安装后重试。",
   restoreConflict: "配置或备份已变化，无法安全还原。请核对客户端配置后重试。",
   recordStorage: "无法读写本机安装记录，请检查应用数据目录的访问权限。",
   withdrawnSkill: "服务端已撤回此平台的安装方案。",
@@ -116,9 +138,14 @@ const messages: Record<string, string> = {
   permission: "Token Matrix 拒绝了读取模型列表的请求，请检查密钥权限。",
   skillPermission: "当前密钥没有读取此平台 Skill 的权限。",
   emptyModelList: "这把密钥的模型列表为空，请检查是否已开通模型。",
+  probeResponse: "客户端回复与本次验证不匹配，请检查 CC Switch 当前启用的条目。",
+  clientExit: "客户端执行失败，请检查 CC Switch 当前启用的供应商和模型。",
+  probeTimeout: "客户端连接验证超时，可以重新验证。",
+  probePermission: "这把密钥没有调用该模型的权限。",
   probeQuota: "这把密钥的可用额度不足。",
   piInference: "安装助手暂时无法调用模型，请稍后重试。",
-  piInferenceTimeout: "安装助手选择模型超时，请稍后重试。",
+  piInferenceTimeout: "等待模型回复超时，请重试。",
+  piUpstream: "模型网关暂时无法处理请求，请稍后重试。",
   piChoice: "安装助手未能选出有效模型，请重试。",
   piTimeout: "安装助手启动超时，请重试。",
   piStart: "安装助手启动失败，请检查安装包后重试。",

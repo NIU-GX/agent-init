@@ -222,3 +222,5 @@ small { color: var(--muted); font-size: 13px; }
 .report-types legend { padding: 0; margin-bottom: 8px; }
 .report-dialog .report-types label { display: inline-flex; align-items: center; gap: 6px; }
 .report-dialog .report-types input { width: 1em; height: 1em; margin: 0; padding: 0; }
+
+.task-activity { margin: .5rem 0; color: var(--accent); font-size: .9rem; }

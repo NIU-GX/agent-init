@@ -9,7 +9,7 @@ import { isAbsolute, join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 
-const markdown = await readFile(new URL("../skills/setup-gemini/SKILL.md", import.meta.url), "utf8");
+const markdown = await readFile(new URL("./fixtures/legacy-skills/setup-gemini/SKILL.md", import.meta.url), "utf8");
 const [instructions, release] = markdown.replaceAll("\r\n", "\n").split("\n## 发布清单\n");
 function jsonBlock(section: string) {
   const block = section.match(/^```json\n([\s\S]*?)\n```$/m);

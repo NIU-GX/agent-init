@@ -1,28 +1,16 @@
 # 安装助手的 Skill
 
-发布版安装助手使用已连接的 Token Matrix API Key 请求以下固定 HTTPS 接口。鉴权与 `GET /v1/models` 相同，使用 `Authorization: Bearer <API Key>`。
+安装助手按 Token Matrix 模型目录选择 Agent。以下五个安装 Skill 编入宿主，Pi 在独立临时目录读取当前任务参数，调用 `run_command`、`setup_progress` 和 `setup_failure`，最后提交含入口、版本和本轮挑战的回执。
 
-| 网关模型平台 | 开发客户端 | Skill 接口 |
-| --- | --- | --- |
-| `gpt` | Codex Desktop | `GET https://token-matrix.com/v1/setup/chatgpt` |
-| `claude` | Claude Code CLI | `GET https://token-matrix.com/v1/setup/claude` |
-| `gemini` | Antigravity CLI | `GET https://token-matrix.com/v1/setup/gemini` |
-
-每个 `family` 对应一张平台卡片。接口返回 `{"object":"sub2api.setup_skill","platform":"…","data":"…"}`，其中 `platform` 为路由末段。`data` 中的 Markdown 包含安装说明和「发布清单」。宿主按本机系统和架构读取表中的镜像、官方备用地址及 SHA-256 或 SHA-512，并核对所选工具是否出现在该家族模型的 `tools` 中。旧版表格清单选择 Codex CLI、Claude Code 和 Antigravity CLI。新单文件清单可在受支持的系统上选择 Codex Desktop。
-
-## 开发与发布
-
-开发模式直接读取下表中的仓库文件。每个平台只维护一个 `SKILL.md`，正文之后的 `## 发布清单` 章节放置一个 JSON 代码块。发布包通过上表接口读取远程 Skill，可以将同一文件全文作为响应的 `data`。旧版 Markdown 表格清单继续受支持。远程服务不可用时，发布版展示错误供重试。
-
-| 本地目录 | 产品与渠道 |
+| Skill | 安装目标 |
 | --- | --- |
-| [Codex Desktop](setup-codex/SKILL.md) | Windows 使用 Microsoft Store，macOS 使用 Homebrew cask，均支持 x64 和 arm64 |
-| [Claude](setup-claude/SKILL.md) | Anthropic 官方发布存储桶中的 Claude Code 2.1.334 可执行文件 |
-| [Gemini](setup-gemini/SKILL.md) | Antigravity CLI 使用 Google 发布的 `agy` 原生制品 |
+| `setup-ccswitch` | CC Switch 桌面应用，负责供应商配置、切换和备份 |
+| `setup-orca` | Orca 桌面应用，作为 Agent 启动入口 |
+| `setup-codex` | 官方 Codex CLI，对应 `gpt` 家族的 `Codex` 工具 |
+| `setup-claude` | Claude Code，对应 `claude` 家族的 `Claude Code` 工具 |
+| `setup-gemini` | Antigravity CLI，对应 `gemini` 家族的 `Antigravity CLI` 工具 |
 
-`setup-codex` 提供 Windows 和 macOS 的 Codex Desktop 安装方案。`setup-gemini` 仅在模型目录的 `tools` 包含 `Antigravity CLI` 时提供该客户端。安装日志会记录选中的客户端和 Skill 来源。
-
-清单中的 `lifecycle.minimum` 和可选的 `maximum` 决定可复用版本范围，两个端点均包含在内。仅声明下限时允许更高版本。首次安装使用 `version`。宿主按发布的正文和版本范围传递安装任务。
+组件安装命令只处理程序本体。宿主负责首次 CC Switch 导入和只读连接验收，供应商变更在 CC Switch 内进行。`setup-codex` 的旧 Desktop 发布清单仅供历史目录预览，新安装计划采用 CLI。
 
 ## 本地清单的目标字段
 

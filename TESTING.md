@@ -1,5 +1,11 @@
 # 测试规则
 
+## Orca 安装流程
+
+`npm run test:e2e -- suite.spec.ts` 验证组件计划、Pi 活动、迟到快照、失败重试与 Orca 启动按钮。`cargo test --locked --manifest-path src-tauri/Cargo.toml --lib setup::suite:: -- --include-ignored` 使用随包 Pi 和本地模型夹具读取 Orca 安装 Skill、执行命令并核对脱敏事件。先运行 `npm run pi:prepare`。
+
+真实安装验收需在干净的设备或虚拟机输入测试 Key，在 CC Switch 确认每个供应商，从 Orca 新开终端运行已匹配的 Agent 并取得预期网关的回复。下面的历史桌面脚本仍使用单平台向导及旧 Skill 的配置合同，不能用于验收新入口。
+
 ## GitHub Actions 桌面全流程
 
 ### 日常验证
