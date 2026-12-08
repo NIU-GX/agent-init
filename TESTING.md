@@ -26,7 +26,7 @@ PR 和推送到 `main` 会在 Windows 上运行 `npm ci`、`npm run build`、`np
 | --- | --- | --- |
 | Codex Desktop | Windows x64、macOS ARM64 | 从 Microsoft Store 或 Homebrew 安装清单指定的桌面应用，核验包身份和版本，用同一桌面包的运行时完成 Responses 请求。点击「开始使用」后，操作系统必须能找到该 GUI 程序的可见窗口。 |
 | Claude Code CLI | Windows x64、macOS ARM64、Ubuntu x64 | 界面显示「准备就绪」，从新 shell 调用 `claude -p`，通过 Anthropic Messages 鉴权并返回本次随机口令。 |
-| Antigravity CLI | Windows x64、macOS ARM64、Ubuntu x64 | 界面显示「准备就绪」，新 shell 读取安装器写入的用户环境，调用 `agy --model gemini-api://… -p` 并取得 Gemini 原生接口返回的本次随机口令。 |
+| Antigravity CLI | Windows x64、macOS ARM64、Ubuntu x64 | 界面显示「准备就绪」，新 shell 读取安装器写入的用户环境，调用 `agy -p` 并取得 Gemini 原生接口返回的本次随机口令。 |
 
 Codex Desktop 的开发清单目前只提供 Windows 和 macOS 目标。Windows 任务使用带 WinGet 的 Windows Server 2025 runner。商店安装失败或渠道版本与清单不符会导致该项失败，可在 `codex-install.log` 查看渠道输出。
 
@@ -38,8 +38,6 @@ Codex Desktop 的开发清单目前只提供 Windows 和 macOS 目标。Windows 
 - 仅修改文档、注释或排版，且不影响功能行为时，跳过功能测试。
 - 仅在必要时运行全量测试，例如共享逻辑的影响范围难以界定，或按模块测试不足以验证跨模块回归风险时。
 
-更改安装执行链路时，先运行 `npm run pi:prepare` 准备当前系统的 Pi，再运行 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib setup:: -- --include-ignored`。该套件通过本地网关、隔离制品和测试密钥验证真实 Pi 的制品获取、命令执行、配置编辑、探针失败回滚和修复。随包运行时另用隔离的 Codex、Gemini 客户端夹具验证正常入口和凭据移除。运行 npm test 校验启动选模与新下载工具的摘要、重定向和取消。设置 `AGENT_INIT_TEST_PUBLIC_GEMINI=1` 后会用 Pi 扩展及旧版安装兼容测试在临时目录准备当前平台的 Gemini 和 Node 官方制品，可用 AGENT_INIT_TEST_ARTIFACTS 指定已有的 SHA-256 缓存目录。测试校验摘要和版本，并用测试密钥在新建的空目录中向本地 Gemini 协议网关发起非交互验证。 该测试也模拟原生接口返回分组 400，验证备用协议的尝试顺序、普通 Gemini 在受信任目录中的冷启动、凭据移除和 401 停止条件。Pi 的模型回复由本地夹具提供。
+更改安装执行链路时，运行 `npm run pi:prepare` 和 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib setup:: -- --include-ignored`。隔离网关提供 Pi 工具调用，验证读取 Skill、配置、客户端真实进程回执和拒绝无效回执。常规 Rust 套件使用 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib`。`repair_local_claude_terminal` 是显式手动修复命令，执行它会操作本机终端配置。
 
-真实网关联调可独立运行 `setup::install_test::live_gemini_with_saved_profile`（`--ignored --exact`）。显式设置 `AGENT_INIT_LIVE_GEMINI_DATA` 为桌面应用数据目录时，测试按桌面流程使用已连接的全局 API Key（需有 GPT 与 Gemini 权限）、现有制品和真实模型额度；常规回归使用本地网关。
-
-设置 `AGENT_INIT_TEST_AGY_BINARY` 为当前系统上已核对来源的官方 agy 可执行文件绝对路径后，Pi 客户端夹具会用真实 Antigravity CLI 向本地网关发起请求。测试使用临时用户目录和测试 Key，在 Windows 隔离用户注册表项，核对 API Key 鉴权、显式选模、失败回滚、旧入口迁移、新终端启动和凭据移除。
+运行 `npm test` 检查发布清单、Skill 探针契约和 Windows 用户注册表的覆盖及还原。显式设置 `AGENT_INIT_TEST_AGY_BINARY`、`AGENT_INIT_TEST_CLAUDE_PROBE`、`AGENT_INIT_TEST_CODEX_PROBE` 为已核实来源的本机客户端绝对路径，可在隔离目录向回环网关执行三个真实探针。沙盒桌面测试单独检查从 UI 到新终端的链路；其中 Pi 模型回执来自测试网关。正式分发还需要验证线上接口交付的 Skill 版本及真实模型联调。

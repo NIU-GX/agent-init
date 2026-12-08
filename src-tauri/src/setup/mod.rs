@@ -8,6 +8,7 @@ mod installed;
 mod launch;
 mod models;
 mod pi;
+mod skill_state;
 mod task;
 
 // 历史安装布局与用户配置的回归夹具，仅在测试构建中编译。
@@ -38,9 +39,25 @@ use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, &'static str>;
 
+#[derive(Clone)]
+struct RegisteredJob {
+    job: Arc<task::Job>,
+    family: String,
+    // 并发重试可能仍携带刚被替换的任务 ID。
+    retry_of: Option<String>,
+}
+
+impl std::ops::Deref for RegisteredJob {
+    type Target = task::Job;
+
+    fn deref(&self) -> &Self::Target {
+        &self.job
+    }
+}
+
 pub struct Setup {
     log: Arc<Diagnostics>,
-    jobs: Mutex<HashMap<String, Arc<task::Job>>>,
+    jobs: Mutex<HashMap<String, RegisteredJob>>,
     client: Client,
     root: PathBuf,
     pi_binary: PathBuf,
@@ -104,7 +121,7 @@ impl Setup {
         catalog::ResolvedSkill,
         &'static str,
     )> {
-        let (source, result) = if cfg!(all(dev, debug_assertions)) {
+        let (source, result) = if cfg!(any(all(dev, debug_assertions), feature = "local-skills")) {
             let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../skills");
             (
                 "local",
@@ -199,6 +216,27 @@ impl Setup {
         Ok(json!({ "platforms":platforms, "message":message, "canRetry":message.is_some() }))
     }
 
+    fn local_platforms(&self, key_hash: Option<&str>) -> Result<Vec<Value>> {
+        let mut rows = Vec::new();
+        for client in catalog::CLIENTS {
+            let record = installed::Installed::load(&self.root, client.id);
+            let unreadable = record.is_err();
+            let record = record.ok().flatten();
+            let can_restore = has_backup(&self.root, client.id)?;
+            if record.is_none() && !can_restore && !unreadable {
+                continue;
+            }
+            let family = record
+                .as_ref()
+                .map_or(default_family(client.id), |r| &r.family);
+            rows.push(json!({"id":client.id,"name":client.tool,"tool":client.tool,
+                "family":family,"familyName":family,"available":false,"canRestore":can_restore,
+                "kind":record.as_ref().map(|r| &r.context["target"]["kind"]),
+                "recordUnreadable":unreadable,"remembered":record.as_ref().is_some_and(|r| Some(r.key_hash.as_str()) == key_hash)}));
+        }
+        Ok(rows)
+    }
+
     async fn connect(&self, supplied: Option<Zeroizing<String>>) -> Result<Value> {
         let _guard = self.credential_change.lock().await;
         let previous = load_connection()?;
@@ -208,7 +246,12 @@ impl Setup {
             None
         };
         let Some(key) = supplied.as_ref().or(previous.as_ref()).or(legacy.as_ref()) else {
-            return Ok(Value::Null);
+            let platforms = self.local_platforms(None)?;
+            return Ok(if platforms.is_empty() {
+                Value::Null
+            } else {
+                json!({"platforms":platforms,"message":"未连接密钥，可以使用本机保存的恢复记录。","canRetry":true})
+            });
         };
         if key.is_empty() || key.len() > 4096 || !key.bytes().all(|c| c.is_ascii_graphic()) {
             return Err("invalidKey");
@@ -227,28 +270,19 @@ impl Setup {
         let key_hash = installed::key_hash(key);
         let mut catalog = match models::discover(&self.pi_binary, key, &self.log).await {
             Ok(authorized) => self.list_families(&authorized.platforms, key).await?,
-            Err(code @ ("network" | "rateLimited" | "piTimeout")) if supplied.is_none() => {
-                let mut platforms = Vec::new();
-                for client in catalog::CLIENTS {
-                    if let Some(record) = installed::Installed::load(&self.root, client.id)
-                        .ok()
-                        .flatten()
-                        .filter(|r| r.key_hash == key_hash)
-                    {
-                        platforms.push(json!({"id":client.id, "name":client.tool, "tool":client.tool,
-                            "family":record.family, "familyName":record.family, "kind":record.context["target"]["kind"],
-                            "available":false}));
-                    }
-                }
+            Err(code)
+                if supplied.is_none() && (code == "network" || inference_unavailable(code)) =>
+            {
+                let platforms = self.local_platforms(Some(&key_hash))?;
                 if platforms.is_empty() {
                     return Err(code);
                 }
-                json!({"platforms":platforms,"message":"暂时无法读取在线目录，仍可打开本机已保存的客户端。","canRetry":true})
+                json!({"platforms":platforms,"message":"暂时无法读取在线目录，可管理本机保存的恢复记录。","canRetry":true})
             }
             Err(code) => return Err(code),
         };
         if let Some(platforms) = catalog["platforms"].as_array_mut() {
-            for row in platforms {
+            for row in platforms.iter_mut() {
                 let Some(id) = row["id"].as_str().filter(|id| !id.is_empty()) else {
                     continue;
                 };
@@ -259,10 +293,16 @@ impl Setup {
                         && row["family"].as_str() == Some(&r.family)
                         && r.matches_kind(row["kind"].as_str())
                 });
-                let can_restore = has_backup(&self.root, id);
+                let can_restore = has_backup(&self.root, id)?;
                 row["remembered"] = json!(remembered);
                 row["recordUnreadable"] = json!(unreadable);
                 row["canRestore"] = json!(can_restore);
+            }
+            for local in self.local_platforms(Some(&key_hash))? {
+                if local["canRestore"] == true && !platforms.iter().any(|p| p["id"] == local["id"])
+                {
+                    platforms.push(local);
+                }
             }
         }
         if changed {
@@ -275,8 +315,14 @@ impl Setup {
         Ok(catalog)
     }
 
-    async fn start(&self, platform: &str, family: &str, kind: Option<&str>) -> Result<Value> {
-        let _guard = self.credential_change.lock().await;
+    // 调用方在查找任务、准备 Skill 和发布新任务期间持有 credential_change。
+    async fn start_locked(
+        &self,
+        platform: &str,
+        family: &str,
+        kind: Option<&str>,
+        retry_of: Option<&str>,
+    ) -> Result<Value> {
         if let Some(job) = self
             .jobs
             .lock()
@@ -284,7 +330,7 @@ impl Setup {
             .get(platform)
             .filter(|j| j.status() == "running")
         {
-            return if job_family(job) == Some(family) && kind.is_none_or(|k| k == job.target.kind) {
+            return if job.family == family && kind.is_none_or(|k| k == job.target.kind) {
                 Ok(job.snapshot())
             } else {
                 Err("clientBusy")
@@ -301,7 +347,7 @@ impl Setup {
             .iter()
             .find(|c| c.id == platform)
             .ok_or("unavailable")?;
-        let models = models::bootstrap(
+        let mut models = models::bootstrap(
             &self.pi_binary,
             expected.tool,
             family,
@@ -323,6 +369,13 @@ impl Setup {
                 maximum.map_or_else(|| "不限".into(), |v| v.to_string())
             ),
         );
+        // 仅按同一密钥已验收的记录调整本次目录的顺序。旧记录缺失时沿用目录顺序。
+        if let Ok(Some(record)) = installed::Installed::load(&self.root, platform)
+            && record.family == family
+            && record.key_hash == installed::key_hash(&credential)
+        {
+            models.prefer_verified_startup(&record.context["piProvider"]);
+        }
         let mut startup = models.startup.iter();
         let mut last_failure = None;
         let (pi_model, workspace) = loop {
@@ -391,9 +444,113 @@ impl Setup {
             models.candidates,
             self.log.clone(),
         );
-        self.jobs.lock().await.insert(platform.into(), job.clone());
+        self.jobs.lock().await.insert(
+            platform.into(),
+            RegisteredJob {
+                job: job.clone(),
+                family: family.into(),
+                retry_of: retry_of.map(str::to_owned),
+            },
+        );
         job.start(credential);
         Ok(job.snapshot())
+    }
+
+    async fn migrate_legacy(&self, platform: &str, key: &str) -> Result<()> {
+        let client = catalog::CLIENTS
+            .iter()
+            .find(|c| c.id == platform)
+            .ok_or("unavailable")?;
+        let record = installed::Installed::load(&self.root, platform)?;
+        let family = record
+            .as_ref()
+            .map_or(default_family(platform), |r| r.family.as_str());
+        let models =
+            models::bootstrap(&self.pi_binary, client.tool, family, key, &self.log).await?;
+        let (resolved, skill, _) = self.resolve_skill(&models.group, key).await?;
+        if resolved.id != platform {
+            return Err("skillChanged");
+        }
+        let pi = models.startup.first().ok_or("noPiModel")?;
+        let base = match pi.api.as_str() {
+            "openai-completions" | "openai-responses" => "https://token-matrix.com/v1",
+            "anthropic-messages" | "google-generative-ai" => "https://token-matrix.com",
+            _ => return Err("piProtocol"),
+        };
+        let mut context = json!({"platform":platform,"root":self.root,"target":skill.target,"candidates":models.candidates,
+            "legacy":true,"installedRecord":installed::path(&self.root,platform)?,"piModel":pi.model,
+            "piProvider":{"model":pi.model,"baseUrl":base,"api":pi.api},"piProtocol":pi.api});
+        if let Some(record) = record {
+            context["target"] = record.context["target"].clone();
+            let binding = &record.context["binding"];
+            context["binding"] = json!({"model":binding["model"],"baseUrl":binding["baseUrl"],"protocol":binding["protocol"]});
+        }
+        skill_state::migrate(&self.root, platform, &skill.bundle.instructions, context)
+    }
+
+    async fn manage(
+        &self,
+        platform: &str,
+        operation: &str,
+        key: Option<&str>,
+    ) -> Result<()> {
+        if !skill_state::exists(&self.root, platform)? {
+            if !has_backup(&self.root, platform)?
+                && installed::Installed::load(&self.root, platform)?.is_none()
+            {
+                return Ok(());
+            }
+            self.migrate_legacy(platform, key.ok_or("legacyRecoveryRequiresKey")?)
+                .await?;
+        }
+        if let Some(key) = key {
+            skill_state::prepare_online(&self.root, platform)?;
+            match pi::manage(
+                &self.pi_binary,
+                &self.root,
+                platform,
+                operation,
+                key,
+                &self.log,
+            )
+            .await
+            {
+                Err(code) if inference_unavailable(code) => {
+                    self.log.write(
+                        "WARN",
+                        "setup.recovery",
+                        format_args!("{platform} Pi 无法推理（{code}），检查离线恢复命令"),
+                    );
+                }
+                Ok(()) if operation == "remove" => {
+                    return skill_state::finish_remove(&self.root, platform);
+                }
+                result => return result,
+            }
+        }
+        skill_state::replay(&self.root, platform, operation).await
+    }
+
+    async fn retry(&self, task_id: &str) -> Result<Value> {
+        let _guard = self.credential_change.lock().await;
+        let job = self
+            .jobs
+            .lock()
+            .await
+            .values()
+            .find(|job| job.id == task_id || job.retry_of.as_deref() == Some(task_id))
+            .cloned()
+            .ok_or("unavailable")?;
+        if job.id != task_id || !matches!(job.status(), "failed" | "cancelled") {
+            return Ok(job.snapshot());
+        }
+        self.start_locked(
+            &job.platform,
+            &job.family,
+            Some(&job.target.kind),
+            Some(task_id),
+        )
+        .await
     }
 
     async fn job(&self, id: &str) -> Result<Arc<task::Job>> {
@@ -402,7 +559,7 @@ impl Setup {
             .await
             .values()
             .find(|j| j.id == id)
-            .cloned()
+            .map(|entry| entry.job.clone())
             .ok_or("unavailable")
     }
 }
@@ -411,13 +568,47 @@ fn job_family(job: &task::Job) -> Option<&str> {
     job.candidates.first()?.get("family")?.as_str()
 }
 
-fn has_backup(root: &std::path::Path, platform: &str) -> bool {
-    if platform == "gemini" {
-        root.join("gemini-pi-binding.json").is_file()
-            || root.join("gemini-native-binding").is_file()
-    } else {
-        root.join(format!("connection-{platform}.saved")).is_file()
+fn inference_unavailable(code: &str) -> bool {
+    matches!(
+        code,
+        "invalidKey"
+            | "piInference"
+            | "piInferenceTimeout"
+            | "noPiModel"
+            | "rateLimited"
+            | "probeQuota"
+            | "probeAuth"
+            | "piStart"
+            | "piTimeout"
+    )
+}
+
+fn default_family(platform: &str) -> &'static str {
+    match platform {
+        "codex" => "gpt",
+        "antigravity" => "gemini",
+        "claude" => "claude",
+        _ => "",
     }
+}
+
+fn has_backup(root: &std::path::Path, platform: &str) -> Result<bool> {
+    if skill_state::exists(root, platform)? {
+        return Ok(true);
+    }
+    let mut names = vec![
+        format!("connection-{platform}.saved"),
+        format!("connection-{platform}.pending"),
+    ];
+    if platform == "antigravity" {
+        names.push("antigravity-gateway-binding.json".into());
+    }
+    for name in names {
+        if root.join(name).try_exists().map_err(|_| "recordStorage")? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn client_key_entry(platform: &str) -> Result<keyring::Entry> {
@@ -583,8 +774,7 @@ pub async fn setup_execute(
             let _guard = setup.credential_change.lock().await;
             if let Some(job) = setup.jobs.lock().await.get(&platform) {
                 return Ok(
-                    if job_family(job) == Some(&family)
-                        && kind.as_deref().is_none_or(|k| k == job.target.kind)
+                    if job.family == family && kind.as_deref().is_none_or(|k| k == job.target.kind)
                     {
                         job.snapshot()
                     } else {
@@ -615,14 +805,7 @@ pub async fn setup_execute(
             }
             Ok(job.snapshot())
         }
-        Action::Retry { task_id } => {
-            let _guard = setup.credential_change.lock().await;
-            let job = setup.job(&task_id).await?;
-            if matches!(job.status(), "failed" | "cancelled") {
-                job.start(load_connection()?.ok_or("invalidKey")?);
-            }
-            Ok(job.snapshot())
-        }
+        Action::Retry { task_id } => setup.retry(&task_id).await,
         Action::Launch { task_id, directory } => {
             let _guard = setup.credential_change.lock().await;
             let platform = if let Some(id) = task_id.strip_prefix("installed:") {
@@ -636,31 +819,34 @@ pub async fn setup_execute(
             };
             let _lock = client_lock(&setup.root, &platform)?;
             let record = installed::Installed::load(&setup.root, &platform)?.ok_or("launch")?;
-            if !load_connection()?.is_some_and(|k| installed::key_hash(&k) == record.key_hash) {
+            let key = load_connection()?.ok_or("invalidKey")?;
+            if installed::key_hash(&key) != record.key_hash {
                 return Err("invalidKey");
             }
-            record
-                .entry
-                .check_connection(&setup.pi_binary, &record.context, &record.key_hash)
-                .await?;
-            let agy_root = (platform == "antigravity").then_some(setup.root.as_path());
-            record
-                .entry
-                .open(directory.as_deref(), &setup.root, agy_root)?;
+            skill_state::check_launch(&setup.root, &platform)?;
+            tokio::task::spawn_blocking(move || {
+                let _lock = _lock;
+                launch::open(&platform, &record.entry, directory)
+            })
+            .await
+            .map_err(|_| "launch")??;
             Ok(Value::Null)
         }
         Action::Start {
             platform,
             family,
             kind,
-        } => setup
-            .start(&platform, &family, kind.as_deref())
-            .await
-            .inspect_err(|code| {
-                setup
-                    .log
-                    .write("WARN", "setup.result", format_args!("准备结束：{code}"))
-            }),
+        } => {
+            let _guard = setup.credential_change.lock().await;
+            setup
+                .start_locked(&platform, &family, kind.as_deref(), None)
+                .await
+                .inspect_err(|code| {
+                    setup
+                        .log
+                        .write("WARN", "setup.result", format_args!("准备结束：{code}"))
+                })
+        }
         Action::ForgetInstallation { platform } => {
             let _guard = setup.credential_change.lock().await;
             if setup
@@ -686,7 +872,14 @@ pub async fn setup_execute(
             }
             let root = &setup.root;
             let _lock = client_lock(root, platform)?;
-            launch::clean_connection(&setup.pi_binary, root, platform, restore).await?;
+            let key = load_connection()?;
+            setup
+                .manage(
+                    platform,
+                    if restore { "restore" } else { "remove" },
+                    key.as_ref().map(|key| key.as_str()),
+                )
+                .await?;
             match client_key_entry(platform)?.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => (),
                 Err(_) => return Err("storage"),
@@ -694,6 +887,9 @@ pub async fn setup_execute(
             match key_entry(platform)?.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => {
                     installed::forget(root, platform)?;
+                    if restore {
+                        skill_state::forget_recovery(root, platform)?;
+                    }
                     setup.jobs.lock().await.remove(platform);
                     setup.log.write(
                         "INFO",
@@ -736,6 +932,45 @@ mod source_tests {
     use super::*;
 
     #[tokio::test]
+    async fn duplicate_retry_returns_the_replacement_even_if_it_already_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let setup = Setup {
+            log: Arc::new(Diagnostics::new(dir.path())),
+            jobs: Mutex::default(),
+            client: Client::new(),
+            root: dir.path().into(),
+            pi_binary: PathBuf::new(),
+            credential_change: Mutex::new(()),
+        };
+        let skills = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../skills");
+        let skill =
+            catalog::local::target(&skills, "antigravity", "antigravity-cli", "cli").unwrap();
+        let job = task::Job::new(
+            "antigravity".into(),
+            skill.target,
+            setup.root.clone(),
+            tempfile::tempdir().unwrap(),
+            String::new(),
+            PathBuf::new(),
+            skill.bundle.instructions,
+            vec![],
+            setup.log.clone(),
+        );
+        job.fail("skillStep");
+        setup.jobs.lock().await.insert(
+            job.platform.clone(),
+            RegisteredJob {
+                job: job.clone(),
+                family: "gemini".into(),
+                retry_of: Some("previous".into()),
+            },
+        );
+        let (first, second) = tokio::join!(setup.retry("previous"), setup.retry("previous"));
+        assert_eq!(first.unwrap(), job.snapshot());
+        assert_eq!(second.unwrap(), job.snapshot());
+    }
+
+    #[tokio::test]
     async fn listing_uses_only_the_builds_skill_source() {
         let dir = tempfile::tempdir().unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -762,7 +997,7 @@ mod source_tests {
         };
         let listing = setup.list_families(&[group], "fixture-only").await.unwrap();
         let platform = &listing["platforms"][0];
-        if cfg!(all(dev, debug_assertions)) {
+        if cfg!(any(all(dev, debug_assertions), feature = "local-skills")) {
             assert_eq!(platform["skillSource"], "local");
             assert_eq!(platform["available"], true);
             assert_eq!(

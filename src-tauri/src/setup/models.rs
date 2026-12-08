@@ -22,6 +22,15 @@ pub(super) struct PiModel<'a> {
     pub pi_api: &'a str,
 }
 impl Models {
+    pub fn prefer_verified_startup(&mut self, provider: &Value) {
+        if let Some(index) = self.startup.iter().position(|candidate| {
+            provider["model"].as_str() == Some(candidate.model.as_str())
+                && provider["api"].as_str() == Some(candidate.api.as_str())
+        }) {
+            self.startup[..=index].rotate_right(1);
+        }
+    }
+
     pub fn client_name(&self, n: usize) -> Result<&str> {
         n.checked_sub(1)
             .and_then(|i| self.candidates.get(i))
@@ -174,4 +183,34 @@ pub(super) fn diagnostic_name<'a>(name: &'a str, key: &str) -> &'a str {
         return "[已隐藏]";
     }
     name
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_only_the_verified_authorized_model_and_protocol() {
+        let mut models: Models = serde_json::from_value(json!({
+            "group":{"family":"gpt","familyName":"GPT","tools":[]}, "candidates":[],
+            "startup":[{"model":"a","api":"responses","source":"catalog"},
+                       {"model":"b","api":"chat","source":"catalog"},
+                       {"model":"b","api":"responses","source":"catalog"}]
+        }))
+        .unwrap();
+        for provider in [Value::Null, json!({"model":"withdrawn", "api":"responses"})] {
+            models.prefer_verified_startup(&provider);
+            assert_eq!(models.startup[0].model, "a");
+        }
+        models.prefer_verified_startup(&json!({"model":"b","api":"responses"}));
+        let order: Vec<_> = models
+            .startup
+            .iter()
+            .map(|m| (m.model.as_str(), m.api.as_str()))
+            .collect();
+        assert_eq!(
+            order,
+            [("b", "responses"), ("a", "responses"), ("b", "chat")]
+        );
+    }
 }

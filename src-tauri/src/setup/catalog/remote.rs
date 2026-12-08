@@ -95,12 +95,11 @@ fn decode_response(endpoint: &str, bytes: &[u8]) -> Result<Bundle> {
 pub(super) fn decode_bundle(bytes: &[u8]) -> Result<Bundle> {
     let body = std::str::from_utf8(bytes)
         .map_err(|_| "invalidSkill")?
-        .trim_start_matches('\u{feff}')
-        .trim();
+        .trim_start_matches('\u{feff}');
     let decoded: String;
-    let text = if body.starts_with('"') {
+    let text = if body.trim_start().starts_with('"') {
         decoded = serde_json::from_str(body).map_err(|_| "invalidSkill")?;
-        decoded.trim()
+        decoded.as_str()
     } else {
         body
     };
@@ -199,39 +198,48 @@ mod tests {
     }
 
     #[test]
-    fn resolves_legacy_claude_release_with_current_reuse_and_config_steps() {
+    fn preserves_published_instructions_and_version_bounds() {
         let mut release = claude("2.1.310");
         release.instructions = "# 远程自定义安装步骤\nset apiKeyHelper using helperCommand".into();
         release.manifest["targets"][0]["lifecycle"] = json!({
             "minimum":"2.1.310","maximum":"2.1.310","channels":["native","npm","managed"]
         });
+        let instructions = release.instructions.clone();
+        let policy = release.manifest["targets"][0]["lifecycle"].clone();
         let skill = release.resolve("claude", "claude-code", "cli").unwrap();
         let (minimum, maximum) = skill.target.bounds().unwrap();
         assert_eq!(minimum.to_string(), "2.1.310");
-        assert!(maximum.is_none());
-        assert!(
-            skill.bundle.manifest["targets"][0]["lifecycle"]
-                .get("maximum")
-                .is_none()
-        );
-        assert!(skill.bundle.instructions.contains("远程自定义安装步骤"));
-        assert!(skill.bundle.instructions.contains("connection_files"));
-        assert!(!skill.bundle.instructions.contains("helperCommand"));
+        assert_eq!(maximum.unwrap(), minimum);
+        assert_eq!(skill.bundle.manifest["targets"][0]["lifecycle"], policy);
+        assert_eq!(skill.bundle.instructions, instructions);
+    }
+
+    #[test]
+    fn retired_product_is_unavailable_even_if_the_gateway_advertises_it() {
+        let mut remote = claude("1.2.3");
+        remote.manifest["targets"][0]["product"] = json!("gemini-cli");
+        remote.manifest["targets"][0]["connection"]["protocol"] = json!("gemini");
+        let group = ModelFamily {
+            family: "gemini".into(),
+            family_name: "Gemini".into(),
+            tools: vec!["Gemini CLI".into(), "Antigravity CLI".into()],
+        };
+        assert_eq!(select(remote, &group).err(), Some("unavailable"));
     }
 
     #[test]
     fn family_skill_chooses_the_client_in_manifest_order() {
         let mut remote = claude("2.2.2");
         let record = remote.manifest["targets"][0].clone();
-        let mut gemini = record.clone();
-        gemini["product"] = json!("gemini-cli");
-        gemini["connection"]["protocol"] = json!("gemini");
-        let mut other_host = gemini.clone();
+        let mut codex = record.clone();
+        codex["product"] = json!("codex");
+        codex["connection"]["protocol"] = json!("responses");
+        let mut other_host = codex.clone();
         other_host["arch"] = json!("other");
-        remote.manifest["targets"] = json!([other_host, record, gemini]);
+        remote.manifest["targets"] = json!([other_host, record, codex]);
         for tools in [
-            ["其他工具", "Gemini CLI", "Claude Code"],
-            ["Claude Code", "其他工具", "Gemini CLI"],
+            ["其他工具", "Codex", "Claude Code"],
+            ["Claude Code", "其他工具", "Codex"],
         ] {
             let group = ModelFamily {
                 family: "gpt".into(),
@@ -245,16 +253,48 @@ mod tests {
     }
 
     #[test]
-    fn decodes_single_file_skill_from_gateway_with_windows_line_endings() {
-        let route = endpoint("claude").unwrap();
-        let markdown = include_str!("../../../../skills/setup-claude/SKILL.md")
-            .replace("\r\n", "\n")
-            .replace('\n', "\r\n");
-        let response = json!({"object":"sub2api.setup_skill","platform":"claude","data":markdown});
-        let skill = decode_response(route, &serde_json::to_vec(&response).unwrap()).unwrap();
-        assert_eq!(skill.manifest["name"], "setup-claude");
-        assert!(!skill.instructions.contains("## 发布清单"));
-        assert!(skill.instructions.contains("connection_files"));
+    fn single_file_skills_resolve_through_their_gateway_routes() {
+        for (family, tool, product, markdown) in [
+            (
+                "gpt",
+                "Codex",
+                "codex-desktop",
+                include_str!("../../../../skills/setup-codex/SKILL.md"),
+            ),
+            (
+                "claude",
+                "Claude Code",
+                "claude-code",
+                include_str!("../../../../skills/setup-claude/SKILL.md"),
+            ),
+            (
+                "gemini",
+                "Antigravity CLI",
+                "antigravity-cli",
+                include_str!("../../../../skills/setup-gemini/SKILL.md"),
+            ),
+        ] {
+            let route = endpoint(family).unwrap();
+            let markdown = markdown.replace("\r\n", "\n").replace('\n', "\r\n");
+            let response = json!({"object":"sub2api.setup_skill","platform":route.rsplit('/').next().unwrap(),"data":markdown});
+            let bundle = decode_response(route, &serde_json::to_vec(&response).unwrap()).unwrap();
+            let group = ModelFamily {
+                family: family.into(),
+                family_name: family.into(),
+                tools: vec![tool.into()],
+            };
+            let result = select(bundle, &group);
+            if family == "gpt" && cfg!(target_os = "linux") {
+                assert_eq!(result.err(), Some("unavailable"));
+                continue;
+            }
+            let (_, skill) = result.unwrap();
+            assert_eq!(skill.target.product, product);
+            assert_eq!(
+                skill.bundle.instructions,
+                markdown.split_once("## 发布清单\r\n").unwrap().0
+            );
+        }
     }
 
     #[test]

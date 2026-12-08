@@ -18,7 +18,7 @@ pub(super) struct Installed {
     pub context: Value,
 }
 
-fn path(root: &Path, platform: &str) -> Result<PathBuf> {
+pub(super) fn path(root: &Path, platform: &str) -> Result<PathBuf> {
     if !catalog::CLIENTS.iter().any(|c| c.id == platform) {
         return Err("unavailable");
     }

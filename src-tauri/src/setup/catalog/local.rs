@@ -11,7 +11,7 @@ pub(in crate::setup) fn target(
     let folder = root.join(match platform {
         "codex" => "setup-codex",
         "claude" => "setup-claude",
-        "gemini" | "antigravity" => "setup-gemini",
+        "antigravity" => "setup-gemini",
         _ => return Err("unknownTool"),
     });
     let markdown = fs::read_to_string(folder.join("SKILL.md")).map_err(|_| "localSkillMissing")?;
@@ -69,7 +69,6 @@ mod tests {
         for (family, platform, product, kind) in [
             ("gpt", "codex", "codex-desktop", "desktop"),
             ("claude", "claude", "claude-code", "cli"),
-            ("gemini", "gemini", "gemini-cli", "cli"),
             ("gemini", "antigravity", "antigravity-cli", "cli"),
         ] {
             let outcome = local_client(

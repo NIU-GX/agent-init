@@ -14,10 +14,11 @@ test("平台目标按系统和架构绑定，拒绝多余参数或跨工具操�
   const bundles = await readBundles();
   for (const { manifest } of bundles) {
     for (const os of ["windows", "macos", "linux"]) {
-      for (const kind of ["cli", "desktop"]) {
+      for (const kind of manifest.platform === "gemini" ? ["cli"] : ["cli", "desktop"]) {
+        const client = manifest.platform === "gemini" ? "antigravity" : manifest.platform;
         const target = {
-          os, kind, arch: "x64", product: manifest.platform, version: "1.2.0",
-          adapter: manifest.platform + "-" + kind + "-fixture",
+          os, kind, arch: "x64", product: manifest.platform === "gemini" ? "antigravity-cli" : manifest.platform, version: "1.2.0",
+          adapter: client + "-" + kind + "-fixture",
           connection: { baseUrl: "https://token-matrix.com", protocol: "fixture" },
           artifact, runtimes: [{ id: "fixture-runtime", version: "1.0.0", artifact }],
         };
@@ -65,6 +66,12 @@ test("离线预览目录的测试签名和包摘要可校验", async () => {
     assert.equal(target.product, "codex-desktop");
     assert.equal(target.adapter, "codex-desktop-responses");
     assert.ok(target.lifecycle.desktop.executable);
+  }
+  const gemini = bundles.find(({ manifest }) => manifest.platform === "gemini")!;
+  assert.ok(gemini.manifest.targets.length > 0);
+  for (const target of gemini.manifest.targets) {
+    assert.equal(target.product, "antigravity-cli");
+    assert.equal(target.kind, "cli");
   }
   for (const { manifest, bytes } of bundles) {
     const entry = index.skills.find(skill => skill.platform === manifest.platform);

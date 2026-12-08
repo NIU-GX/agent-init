@@ -2,7 +2,7 @@ use super::{
     Diagnostics, Result,
     catalog::ResolvedSkill,
     models::{Models, PiModel, diagnostic_name},
-    task::Job,
+    task::{FAILURE_CODES, Job, known_failure},
 };
 use reqwest::Url;
 use serde_json::{Value, json};
@@ -342,7 +342,19 @@ fn rpc_command(
                 command.env(name, value);
             }
         }
-        command.args(["--tools", "read,write,edit,run_command,fetch_artifact,connection_files,prepare_gemini,verify_client,setup_progress,setup_failure", "--extension"]).arg(binary.parent().unwrap().with_file_name("setup").join("extension.ts"));
+        command
+            .args([
+                "--tools",
+                "read,write,edit,run_command,setup_progress,setup_failure",
+                "--extension",
+            ])
+            .arg(
+                binary
+                    .parent()
+                    .unwrap()
+                    .with_file_name("setup")
+                    .join("extension.ts"),
+            );
     } else {
         command.arg("--no-tools");
     }
@@ -373,40 +385,191 @@ async fn abort_rpc(stdin: &mut ChildStdin, reader: &mut RpcReader) {
     .await;
 }
 
-pub(super) async fn run_skill(job: &Job, key: &str) -> Result<()> {
-    let dir = job.workspace.path();
-    let skill_dir = dir.join(format!("setup-{}", job.platform));
-    let _lock = super::client_lock(&job.root, &job.platform)?;
+fn read_json(path: &Path) -> Result<Value> {
+    let meta = fs::symlink_metadata(path).map_err(|_| "skillIncomplete")?;
+    if !meta.is_file() || meta.len() > 1024 * 1024 {
+        return Err("skillIncomplete");
+    }
+    serde_json::from_reader(fs::File::open(path).map_err(|_| "piWorkspace")?)
+        .map_err(|_| "skillIncomplete")
+}
 
-    let config: Value = serde_json::from_slice(
-        &fs::read(dir.join("agent/models.json")).map_err(|_| "piWorkspace")?,
-    )
-    .map_err(|_| "piWorkspace")?;
+pub(super) async fn run_skill(job: &Job, key: &str) -> Result<()> {
+    let _lock = super::client_lock(&job.root, &job.platform)?;
+    let dir = job.workspace.path();
+    let binding = read_json(&dir.join("client-model.json"))?;
+    let config = read_json(&dir.join("agent/models.json"))?;
     let provider = &config["providers"][PROVIDER];
-    let gateway = provider["baseUrl"].as_str().ok_or("piGateway")?;
-    let api = provider["api"].as_str().ok_or("piProtocol")?;
-    let binding: Value = serde_json::from_slice(
-        &fs::read(dir.join("client-model.json")).map_err(|_| "piWorkspace")?,
-    )
-    .map_err(|_| "piWorkspace")?;
-    let file_credential = matches!(job.platform.as_str(), "codex" | "claude");
-    let context = json!({"platform":job.platform,"target":job.target,"root":job.root,"binding":binding,"fileCredential":file_credential,"piProtocol":api,"candidates":job.candidates});
-    let mut command = rpc_command(
-        &job.binary,
-        dir,
-        &skill_dir.join("SKILL.md"),
-        key,
+    let context = json!({"operation":"install", "platform":job.platform,"target":job.target,
+        "root":job.root,"binding":binding,"candidates":job.candidates,"piModel":job.model,
+        "piProvider":{"baseUrl":provider["baseUrl"],"api":provider["api"],"model":job.model}});
+    let mut retried = false;
+    let mut attempt_context = context.clone();
+    let result = loop {
+        super::skill_state::pin(job, &context)?;
+        let result = execute_skill(
+            &job.binary,
+            dir,
+            &job.instructions,
+            attempt_context.clone(),
+            key,
+            &job.log,
+            Some(job),
+        )
+        .await;
+        match result {
+            Ok(result) => break result,
+            Err(cause) => {
+                // RPC 取消、推理失败也必须回放 Skill 已封存的本轮恢复步骤。
+                let pending = job
+                    .root
+                    .join(format!("connection-{}.pending", job.platform));
+                let has_pending = pending.try_exists().map_err(|_| "recordStorage")?;
+                job.log.write(
+                    "WARN",
+                    "skill.recovery",
+                    format_args!(
+                        "任务={}，安装返回={cause}，存在待恢复记录={has_pending}",
+                        job.id
+                    ),
+                );
+                if has_pending {
+                    let recovery =
+                        super::skill_state::replay(&job.root, &job.platform, "recover").await;
+                    job.log.write(
+                        if recovery.is_err() { "WARN" } else { "INFO" },
+                        "skill.recovery",
+                        format_args!(
+                            "任务={}，自动恢复结果={}",
+                            job.id,
+                            recovery.as_ref().err().copied().unwrap_or("完成")
+                        ),
+                    );
+                    recovery?;
+                }
+                if cause == "recoveryScriptChanged" && !retried && !has_pending {
+                    if job.is_cancelled() {
+                        return Err("cancelled");
+                    }
+                    retried = true;
+                    attempt_context["retryReason"] = json!(
+                        "恢复脚本在封存后发生变化。本轮先在临时路径编辑、检查语法，并在隔离目录验证 recover 可执行，再一次性发布到固定路径，继续按本次 Skill 执行。"
+                    );
+                    job.log.write(
+                        "INFO",
+                        "skill.retry",
+                        format_args!(
+                            "任务={}，恢复脚本已变化，无待恢复事务，自动重新准备 1/1",
+                            job.id
+                        ),
+                    );
+                    continue;
+                }
+                return Err(cause);
+            }
+        }
+    };
+    let entry: super::launch::VerifiedEntry =
+        serde_json::from_value(result["entry"].clone()).map_err(|_| "launch")?;
+    let family = super::job_family(job).ok_or("noClientModel")?;
+    if !job.candidates.iter().any(|c| c["model"] == entry.model) {
+        return Err("noClientModel");
+    }
+    entry.validate()?;
+    super::skill_state::seal(job)?;
+    super::installed::Installed {
+        family: family.into(),
+        key_hash: super::installed::key_hash(key),
+        started_at: job.snapshot()["startedAt"].as_u64().unwrap_or_default(),
+        entry,
+        context,
+    }
+    .save(&job.root, &job.platform)?;
+    job.log.record_models(
+        &job.platform,
+        family,
         &job.model,
-        gateway,
-        true,
+        result["entry"]["model"].as_str(),
+        key,
     );
-    if job.platform == "antigravity" {
-        // 版本探测或模型请求都可能启动 agy 的自更新，安装期间保持已核验的制品。
-        command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    job.ready();
+    Ok(())
+}
+
+pub(super) async fn manage(
+    binary: &Path,
+    root: &Path,
+    platform: &str,
+    operation: &str,
+    key: &str,
+    log: &Diagnostics,
+) -> Result<()> {
+    let (instructions, mut context) = super::skill_state::load(root, platform)?;
+    let workspace = tempfile::Builder::new()
+        .prefix("agent-init-manage-")
+        .tempdir()
+        .map_err(|_| "piWorkspace")?;
+    let dir = workspace.path();
+    context["operation"] = json!(operation);
+    context["directory"] = json!(root);
+    context["entry"] = json!(super::installed::Installed::load(root, platform)?.map(|r| r.entry));
+    let provider = &context["piProvider"];
+    let model = context["piModel"].as_str().ok_or("piModel")?;
+    let gateway = provider["baseUrl"].as_str().ok_or("piGateway")?;
+    if !trusted_gateway(gateway) {
+        return Err("piGateway");
+    }
+    let config = json!({"providers":{(PROVIDER):{"baseUrl":gateway,"api":provider["api"],"apiKey":format!("${KEY_ENV}"),"models":[{"id":model,"name":model}]}}});
+    fs::create_dir(dir.join("agent"))
+        .and_then(|_| fs::write(dir.join("agent/models.json"), config.to_string()))
+        .map_err(|_| "piWorkspace")?;
+    execute_skill(binary, dir, &instructions, context, key, log, None)
+        .await
+        .map(|_| ())
+}
+
+async fn execute_skill(
+    binary: &Path,
+    dir: &Path,
+    instructions: &str,
+    mut context: Value,
+    key: &str,
+    log: &Diagnostics,
+    job: Option<&Job>,
+) -> Result<Value> {
+    let skill_file = dir.join("active-skill").join("SKILL.md");
+    fs::create_dir_all(skill_file.parent().ok_or("piWorkspace")?)
+        .and_then(|_| fs::write(&skill_file, instructions))
+        .map_err(|_| "piWorkspace")?;
+    let attempt = tempfile::Builder::new()
+        .prefix("verify-")
+        .tempdir_in(dir)
+        .map_err(|_| "piWorkspace")?;
+    let challenge = format!(
+        "OK-{}",
+        attempt
+            .path()
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("piWorkspace")?
+    );
+    context["failureCodes"] = json!(FAILURE_CODES);
+    context["challenge"] = json!(challenge);
+    let result_path = dir.join("skill-result.json");
+    match fs::remove_file(&result_path) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(_) => return Err("piWorkspace"),
     }
     fs::write(dir.join("setup-context.json"), context.to_string()).map_err(|_| "piWorkspace")?;
+    let model = context["piModel"].as_str().ok_or("piModel")?;
+    let api = context["piProvider"]["api"].as_str().ok_or("piProtocol")?;
+    let gateway = context["piProvider"]["baseUrl"]
+        .as_str()
+        .ok_or("piGateway")?;
+    let mut command = rpc_command(binary, dir, &skill_file, key, model, gateway, true);
     #[cfg(test)]
-    {
+    if let Some(job) = job {
         let home = job.root.join("home");
         fs::create_dir_all(&home).map_err(|_| "storage")?;
         command
@@ -419,255 +582,225 @@ pub(super) async fn run_skill(job: &Job, key: &str) -> Result<()> {
     let mut reader = BufReader::new(child.stdout.take().ok_or("piRpc")?.take(128 * 1024 * 1024));
     tokio::time::timeout(
         Duration::from_secs(20),
-        handshake(&mut stdin, &mut reader, &job.model, api, gateway),
+        handshake(&mut stdin, &mut reader, model, api, gateway),
     )
     .await
     .map_err(|_| "piTimeout")??;
-    let prompt = format!(
-        "{}\n本次任务：{}。工作目录是临时目录，用户目录和 PATH 由工具提供。用 read、write、edit 和 run_command 实施 Skill；用 fetch_artifact 获取本次 Skill 清单声明的制品，connection_files 准备配置草稿，verify_client 在普通环境验收。旧版 Skill 的 inspect、detect 等词表示阶段，通过当前工具实施。使用 setup_progress 报告阶段。{}",
-        job.instructions,
-        context,
-        if job.platform == "gemini" && job.target.kind == "cli" {
-            "Gemini CLI 首次直接调用 prepare_gemini 空参数，工具可复用已有安装并自动修复协议。"
-        } else if job.target.product == "claude-code" && job.target.kind == "cli" {
-            "本次 Claude Code 兼容策略取 lifecycle.minimum（缺省取 target.version），所有达到或高于最低版本的官方客户端直接复用，即使旧 Skill 正文写有上限也适用。请解析 claude --version 的三段数字，随 program、可选 script 一起传给 verify_client 的 version 参数。connection_files 已准备好本次连接草稿。"
-        } else if matches!(job.platform.as_str(), "codex" | "claude") {
-            "按所选 Skill 安装或复用客户端。connection_files 已生成当前版本的用户级配置草稿。保留占位 Key，直接使用 verify_client 合并配置并验证；切换候选模型时传 candidate。"
-        } else if job.platform == "antigravity" {
-            "首次直接空参数调用 verify_client。宿主会查找普通 agy 入口并核对清单或 Google 官方稳定版制品，支持自动更新后等于或高于最低版本的客户端。旧目录名或旧摘要与当前文件不同，仍须交给此工具核验。返回 inspectRequired 时按 Skill 定位或安装。当前 agy 适配器使用 Gemini API Key 模式。connection_files 已准备好 modelProvider=gemini 的草稿，保留它；不要自行修改用户配置或凭据。取得已核实的原生 agy 路径后直接调用 verify_client；它使用本次绑定的模型、真实网关及系统用户环境完成验证。"
-        } else {
-            ""
-        }
-    );
+    let prompt = "同一轮读取 active-skill/SKILL.md 和 setup-context.json。按 operation 执行 Skill。同一阶段互不依赖的只读检查可以合并，写入操作遵循 Skill 的事务顺序。每次 run_command 填写 purpose。完成后将结果写入 skill-result.json。";
     stdin
-        .write_all(
-            format!(
-                "{}\n",
-                json!({"type":"prompt","id":"install","message":prompt})
-            )
-            .as_bytes(),
-        )
+        .write_all(format!("{}\n", json!({"type":"prompt","message":prompt})).as_bytes())
         .await
         .map_err(|_| "piRpc")?;
-    let mut continuations = 0;
-    let mut cause = "skillIncomplete";
-    let mut calls = 0;
-    let session_start = Instant::now();
-    let mut timings = std::collections::HashMap::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1800);
+    let cancelled = async {
+        if let Some(j) = job {
+            j.cancellation().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::pin!(cancelled);
+    let mut proofs = Vec::new();
+    let mut calls = 0;
+    let mut active_calls = std::collections::HashMap::new();
+    let task_id = job.map_or("manage", |j| j.id.as_str());
     loop {
         let event = tokio::select! {
             event = read_event(&mut reader) => event?,
-            reason = async { tokio::select! { _ = job.cancellation() => "cancelled", _ = tokio::time::sleep_until(deadline) => "skillTimeout" } } => {
-                abort_rpc(&mut stdin,&mut reader).await;
-                return Err(reason);
-            }
+            _ = &mut cancelled => { abort_rpc(&mut stdin, &mut reader).await; return Err("cancelled"); }
+            _ = tokio::time::sleep_until(deadline) => { abort_rpc(&mut stdin, &mut reader).await; return Err("skillTimeout"); }
         };
         let name = event["toolName"].as_str().unwrap_or("");
+        let tool = match name {
+            "read" | "write" | "edit" | "run_command" | "setup_progress" | "setup_failure" => name,
+            _ => "unknown",
+        };
+        let call_id = event["toolCallId"].as_str().unwrap_or("");
         let detail = &event["result"]["details"];
         match event["type"].as_str() {
+            Some("tool_execution_start") => {
+                calls += 1;
+                if calls > 240 {
+                    abort_rpc(&mut stdin, &mut reader).await;
+                    return Err("skillBudget");
+                }
+                let context = if tool == "run_command" {
+                    let args = &event["args"];
+                    let purpose = match args["purpose"].as_str() {
+                        Some(
+                            value @ ("discover" | "checkVersion" | "checkDigest" | "backup"
+                            | "download" | "install" | "configure" | "probe" | "recover"
+                            | "restore" | "remove" | "launch"),
+                        ) => value,
+                        _ => "未标注",
+                    };
+                    let mode = if args["program"].is_string() {
+                        "直接执行"
+                    } else {
+                        "shell"
+                    };
+                    format!("，用途={purpose}，方式={mode}")
+                } else {
+                    String::new()
+                };
+                active_calls.insert(call_id.to_owned(), (calls, Instant::now()));
+                log.write(
+                    "INFO",
+                    "skill.tool",
+                    format_args!("任务={task_id}，调用#{calls}，开始 {tool}{context}"),
+                );
+            }
+            Some("tool_execution_end") => {
+                let timing = active_calls.remove(call_id);
+                let failed = event["isError"] == true;
+                let exit = detail["exitCode"].as_i64();
+                let hint = match detail["failure"].as_str() {
+                    Some("permission") => "，错误线索=权限不足",
+                    Some("shellSyntax") => "，错误线索=shell 语法错误",
+                    Some("diskFull") => "，错误线索=磁盘已满",
+                    Some("notFound") => "，错误线索=文件或命令缺失",
+                    Some("network") => "，错误线索=网络异常",
+                    Some("unknown") => "，错误线索=未识别",
+                    _ => "",
+                };
+                let level = if failed || !hint.is_empty() || exit.is_some_and(|code| code != 0) {
+                    "WARN"
+                } else {
+                    "INFO"
+                };
+                let call = timing
+                    .map(|(index, started)| {
+                        format!("调用#{index}，耗时={}ms", started.elapsed().as_millis())
+                    })
+                    .unwrap_or_else(|| "缺少开始事件".into());
+                let exit_info = exit
+                    .map(|code| format!("，退出码={code}"))
+                    .unwrap_or_default();
+                log.write(
+                    level,
+                    "skill.tool",
+                    format_args!(
+                        "任务={task_id}，{call}，结束 {tool}，工具报错={failed}{exit_info}{hint}"
+                    ),
+                );
+                if let (Some(spawn), Some(exit)) = (
+                    detail["probeTiming"]["spawnMs"].as_u64(),
+                    detail["probeTiming"]["exitMs"].as_u64(),
+                ) {
+                    let first = detail["probeTiming"]["firstStdoutMs"]
+                        .as_u64()
+                        .map(|ms| format!("{ms}ms"))
+                        .unwrap_or_else(|| "无输出".into());
+                    log.write("INFO", "skill.probe", format_args!(
+                        "任务={task_id}，从发起探针起算，进程启动={spawn}ms，首次标准输出={first}，进程退出={exit}ms"
+                    ));
+                }
+                if name == "setup_failure" {
+                    // Pi 可能在调用扩展之前拒绝枚举外的参数，忽略验证错误正文。
+                    let cause = if failed {
+                        None
+                    } else {
+                        detail["cause"].as_str()
+                    };
+                    let code = known_failure(cause).unwrap_or("skillIncomplete");
+                    if let Some(job) = job {
+                        job.fail(code);
+                    }
+                    return Err(code);
+                }
+                if failed {
+                    continue;
+                }
+
+                if let Some(job) = job {
+                    if matches!(name, "write" | "edit" | "run_command") {
+                        super::skill_state::checkpoint_if_present(job)?;
+                    }
+                }
+                match name {
+                    "run_command" => {
+                        if let Some(program) = detail["probeProgram"].as_str() {
+                            proofs.push((
+                                PathBuf::from(program),
+                                detail["firstArg"].as_str().map(PathBuf::from),
+                            ));
+                        }
+                    }
+                    "setup_progress" => {
+                        if let Some(j) = job {
+                            j.progress(
+                                detail["phase"].as_str().unwrap_or(""),
+                                detail["preparation"].as_str(),
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                    _ => (),
+                }
+            }
             Some("message_end") if event["message"]["stopReason"] == "error" => {
                 let (status, category) =
                     error_hints(event["message"]["errorMessage"].as_str().unwrap_or(""));
-                job.log.write(
+                log.write(
                     "WARN",
                     "skill.inference",
                     format_args!("模型请求失败，状态={status:?}，分类={category}"),
                 );
-                match (status, category) {
-                    (Some(401), _) => return Err("probeAuth"),
-                    (Some(402), _) | (_, "额度不足") => return Err("probeQuota"),
-                    (Some(429), _) | (_, "请求受限") => cause = "rateLimited",
-                    _ => (),
-                }
-            }
-            Some("tool_execution_start") => {
-                let tool = match name {
-                    "run_command" | "prepare_gemini" | "connection_files" | "verify_client"
-                    | "setup_progress" | "read" | "write" | "edit" | "fetch_artifact" => name,
-                    _ => "other",
-                };
-                if let Some(id) = event["toolCallId"].as_str() {
-                    timings.insert(id.to_owned(), (tool.to_owned(), Instant::now()));
-                }
-                job.log.write(
-                    "INFO",
-                    "skill.tool",
-                    format_args!(
-                        "{} {} 开始 {tool}，会话耗时={}ms",
-                        job.platform,
-                        job.id,
-                        session_start.elapsed().as_millis()
-                    ),
-                );
-                calls += 1;
-                if calls > 120 {
-                    abort_rpc(&mut stdin, &mut reader).await;
-                    return Err("skillBudget");
-                }
-                if name == "verify_client" {
-                    job.progress("verify", None, None, None);
-                }
-                if name == "fetch_artifact" {
-                    job.progress("download", None, None, None);
-                }
-            }
-            Some("tool_execution_update") if name == "fetch_artifact" => {
-                let d = &event["partialResult"]["details"];
-                job.progress(
-                    "download",
-                    None,
-                    d["downloaded"].as_u64(),
-                    d["total"].as_u64(),
-                );
-            }
-            Some("tool_execution_update") if matches!(name, "prepare_gemini" | "verify_client") => {
-                let d = &event["partialResult"]["details"];
-                if let Some(phase) = d["phase"].as_str() {
-                    job.progress(phase, d["preparation"].as_str(), None, None);
-                }
-                if let Some(
-                    protocol @ ("gemini" | "messages" | "responses" | "openai-responses"
-                    | "openai-completions"),
-                ) = d["protocol"].as_str()
-                {
-                    let attempt = d["attempt"].as_u64().unwrap_or(1);
-                    if let (Some(model), Some(family)) =
-                        (d["model"].as_str(), super::job_family(job))
-                    {
-                        job.log
-                            .record_models(&job.platform, family, &job.model, Some(model), key);
-                    }
-                    let model = d["model"]
-                        .as_str()
-                        .map(|m| diagnostic_name(m, key))
-                        .unwrap_or("未知");
-                    let previous = match d["previousCause"].as_str() {
-                        Some("geminiKeyGroup") => "原生接口拒绝 Key 分组",
-                        Some("clientExit") => "上一接口调用失败",
-                        Some("probeModel") => "上一接口不支持模型",
-                        Some(_) => "上一接口验证失败",
-                        None => "首次尝试",
-                    };
-                    job.log.write(
-                        "INFO",
-                        "skill.probe",
-                        format_args!(
-                            "{} {} 第 {attempt} 次验证，模型={model}，协议={protocol}，原因={previous}，会话耗时={}ms",
-                            job.platform, job.id,
-                            session_start.elapsed().as_millis()
-                        ),
-                    );
-                    if attempt > 1 {
-                        job.retrying_protocol(protocol);
-                    }
-                }
-            }
-            Some("tool_execution_end") => {
-                if let Some(
-                    code @ ("storage"
-                    | "profileWrite"
-                    | "terminalEntry"
-                    | "connectionFilesRequired"
-                    | "configConflict"
-                    | "clientEntry"
-                    | "unknownSource"
-                    | "installedModified"
-                    | "versionMismatch"
-                    | "desktopAdapterMissing"
-                    | "geminiKeyGroup"
-                    | "probeAuth"
-                    | "probeModel"
-                    | "probePermission"
-                    | "probeResponse"
-                    | "processTimeout"
-                    | "clientExit"),
-                ) = detail["cause"].as_str()
-                {
-                    job.log.write("WARN", "skill.cause", format_args!("{code}"));
-                }
-                if let Some((tool, t)) = event["toolCallId"]
-                    .as_str()
-                    .and_then(|id| timings.remove(id))
-                {
-                    job.log.write(
-                        "INFO",
-                        "skill.tool",
-                        format_args!(
-                            "{} {} {tool} 调用完成，耗时={}ms，错误={}",
-                            job.platform,
-                            job.id,
-                            t.elapsed().as_millis(),
-                            event["isError"] == true || detail.get("cause").is_some()
-                        ),
-                    );
-                }
-                if event["isError"] == true {
-                    continue;
-                }
-                if name == "setup_failure" {
-                    job.fail(detail["cause"].as_str().unwrap_or("skillIncomplete"));
-                    return Ok(());
-                }
-                if name == "setup_progress" {
-                    job.progress(
-                        detail["phase"].as_str().unwrap_or(""),
-                        detail["preparation"].as_str(),
-                        None,
-                        None,
-                    );
-                } else if matches!(name, "verify_client" | "prepare_gemini") {
-                    if let Some(value) = detail.get("verified") {
-                        let entry: super::launch::VerifiedEntry =
-                            serde_json::from_value(value.clone()).map_err(|_| "launch")?;
-                        entry.validate()?;
-                        let family = super::job_family(job).ok_or("noClientModel")?;
-                        job.log.record_models(
-                            &job.platform,
-                            family,
-                            &job.model,
-                            Some(&entry.model),
-                            key,
-                        );
-                        super::installed::Installed {
-                            family: family.into(),
-                            key_hash: super::installed::key_hash(key),
-                            started_at: job.snapshot()["startedAt"].as_u64().unwrap_or_default(),
-                            entry,
-                            context: json!({"platform": job.platform, "target": job.target, "root":job.root,
-                                "binding": binding, "fileCredential": file_credential}),
-                        }.save(&job.root, &job.platform)?;
-                        job.ready();
-                        return Ok(());
-                    }
-                    if detail.get("cause").is_none() {
-                        continue;
-                    }
-                    cause = match detail["cause"].as_str() {
-                        Some("geminiKeyGroup") => "geminiKeyGroup",
-                        Some("geminiRecoveryFailed") => "geminiRecoveryFailed",
-                        Some("probeAuth") => return Err("probeAuth"),
-                        Some("probePermission") => return Err("probePermission"),
-                        Some("configConflict") => "configConflict",
-                        Some("probeModel") => "probeModel",
-                        _ => "probeResponse",
-                    };
-                }
+                return Err(match status {
+                    Some(401) => "probeAuth",
+                    Some(402) => "probeQuota",
+                    Some(429) => "rateLimited",
+                    _ => "piInference",
+                });
             }
             Some("agent_settled") => {
-                if continuations >= 2 || event["aborted"] == true {
-                    return Err(cause);
+                if event["aborted"] == true {
+                    return Err("cancelled");
                 }
-                continuations += 1;
-                let next = json!({"type":"prompt","message":"实际客户端仍未通过验证。根据工具回执继续执行并调用 verify_client。"});
-                stdin
-                    .write_all(format!("{next}\n").as_bytes())
-                    .await
-                    .map_err(|_| "piRpc")?;
+                let result = read_json(&result_path)?;
+                if result["challenge"] != challenge {
+                    return Err("skillIncomplete");
+                }
+                if job.is_some() {
+                    validate_proof(&result["entry"], &proofs)?;
+                }
+                return Ok(result);
             }
             Some("response") if event["success"] == false => return Err("piInference"),
-            _ => {}
+            _ => (),
         }
+    }
+}
+
+fn validate_proof(entry: &Value, proofs: &[(PathBuf, Option<PathBuf>)]) -> Result<()> {
+    let program = entry["probe"]
+        .as_str()
+        .or_else(|| entry["program"].as_str())
+        .ok_or("probeResponse")?;
+    let script = entry["script"].as_str().map(Path::new);
+    let path = Path::new(program)
+        .canonicalize()
+        .map_err(|_| "probeResponse")?;
+    if let Some(expected) = entry["probeHash"].as_str() {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        std::io::copy(
+            &mut fs::File::open(&path).map_err(|_| "probeResponse")?,
+            &mut digest,
+        )
+        .map_err(|_| "probeResponse")?;
+        if format!("{:x}", digest.finalize()) != expected {
+            return Err("probeResponse");
+        }
+    }
+    if proofs.iter().any(|(p, arg)| {
+        p.canonicalize().ok().as_ref() == Some(&path)
+            && script.is_none_or(|s| arg.as_deref() == Some(s))
+    }) {
+        Ok(())
+    } else {
+        Err("probeResponse")
     }
 }
 

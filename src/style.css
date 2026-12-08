@@ -145,7 +145,7 @@ small { color: var(--muted); font-size: 13px; }
 .primary { background: var(--accent); color: var(--on-accent); border-color: transparent; }
 .secondary { color: var(--ink); background: var(--surface); }
 .primary:hover:enabled, .secondary:hover:enabled { filter: brightness(.94); }
-.feedback, .task-message, .settings { color: var(--muted); font-size: 14px; }
+.feedback, .task-message { color: var(--muted); font-size: 14px; }
 .feedback { display: flex; align-items: center; gap: 8px; margin-top: 16px; overflow-wrap: anywhere; }
 .info-mark { width: 15px; height: 15px; border: 1px solid currentColor; border-radius: 50%; text-align: center; font: 600 11px/14px Georgia, serif; flex: none; }
 .key-form .feedback { margin: 0; }
@@ -181,22 +181,6 @@ small { color: var(--muted); font-size: 13px; }
 .download progress::-webkit-progress-bar { background: var(--line); }
 .download progress::-webkit-progress-value { background: var(--ink); }
 .download progress::-moz-progress-bar { background: var(--ink); }
-.settings { grid-column: 1 / -1; border-top: 1px solid var(--line); }
-.settings summary {
-  list-style: none; display: flex; align-items: center; gap: 9px; padding: 12px 22px;
-  cursor: pointer; font-size: 13px;
-}
-.settings summary::-webkit-details-marker { display: none; }
-.settings summary svg { width: 16px; height: 16px; }
-.settings summary::after { content: ''; width: 6px; height: 6px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); margin-left: auto; }
-.settings[open] summary::after { transform: rotate(225deg); }
-.settings summary:hover, .settings-actions button:hover:enabled { background: var(--tint); }
-.settings summary:focus-visible, .settings-actions button:focus-visible { outline-offset: -3px; }
-.settings-actions { display: grid; padding: 0 14px 10px; }
-.settings-actions .link { justify-content: flex-start; padding: 8px; border-radius: 5px; font-size: 13px; text-decoration: none; }
-.settings-actions svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
-.settings-actions .remove-key { color: var(--error); }
-.path { padding: 0 8px 8px 31px; overflow-wrap: anywhere; }
 .spinner { display: inline-block; flex: none; width: 1em; height: 1em; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(1turn); } }
 

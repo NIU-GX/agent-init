@@ -31,7 +31,7 @@
 | `clientModel` | string 或 null | 为目标客户端选择或验证的模型调用名，最多 256 个 UTF-16 码元 |
 | `categories` | string[]，可省略 | 可多选，最多 5 项。允许 `密钥与权限`、`平台识别`、`下载与安装`、`客户端连接`、`其他`。省略或传 `[]` 表示未选择，保存时去重 |
 | `description` | string | 用户填写的问题描述，最多 1000 个 Unicode 码点 |
-| `logs` | string | 本次进程最近最多 256 条脱敏诊断记录，按时间顺序拼接为一个字符串，换行在 JSON 中编码为 `\n` |
+| `logs` | string | 本次进程最近最多 1024 条脱敏诊断记录，日志内容按 JSON 转义后最多 192 KiB，按时间顺序拼接为一个字符串，换行在 JSON 中编码为 `\n` |
 
 当前桌面客户端按 `family` 和 `platform` 的组合选择任务及模型。没有选中组合时，`task`、`piModel` 和 `clientModel` 均为 `null`。
 
@@ -45,7 +45,7 @@
 | `failed` | 流程出现错误，可能尚未创建任务 |
 | `cancelled` | 安装任务已取消 |
 
-当 `task` 为对象时，接收端要求以下三个字符串，并将它们保存到报告。桌面端还可能随任务快照发送任务 ID、开始时间、下载字节数等信息。
+当 `task` 为对象时，接收端要求以下三个字符串，并将它们保存到报告。接收端还保存可用的 `id`（可对应日志中的任务编号）、`startedAt`（Unix 毫秒）、`preparation`（install、upgrade 或 reuse）、`downloaded` 和 `total`（字节）、`installed`、`needsArtifacts` 和 `canRetry`（布尔值）。旧报告可以省略这些字段。
 
 | 字段 | 内容 |
 | --- | --- |

@@ -38,7 +38,7 @@ async function desktop(page: Page, firstError?: string, delayed: string[] = [], 
           case "hasKey": return savedKey;
           case "removeKey": savedKey = false; return null;
           case "task": return action.platform === "codex" && localStorage.getItem("fixture-installed")
-            ? task("ready", "verify", "已读取上次安装记录。") : null;
+            ? { ...task("ready", "verify", "已读取上次安装记录。"), id: "installed:codex" } : null;
           case "forgetInstallation": localStorage.removeItem("fixture-installed"); return null;
           case "restoreConfig": localStorage.removeItem("fixture-installed"); localStorage.removeItem("fixture-backup"); return null;
           case "start":
@@ -114,9 +114,9 @@ for (const hasLocal of [true, false]) {
     }, hasLocal);
     await page.goto("/");
     await page.getByRole("button", { name: hasLocal ? /GPT.*Codex 桌面版/ : /GPT.*暂无可用安装方案/ }).click();
-    await expect(page.getByText(hasLocal ? /已选用本地 Skill/ : /本地 Skill 尚未提供/)).toBeVisible();
-    await expect(page.getByRole("button", { name: "移除此客户端密钥" })).toBeVisible();
-    await expect(page.getByRole("button", { name: /开始安装/ })).toBeEnabled({ enabled: hasLocal });
+    await expect(page.getByRole("heading", { name: hasLocal ? "准备安装" : "暂无安装方案" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "移除此客户端密钥" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /开始安装/ })).toHaveCount(hasLocal ? 1 : 0);
     await expect(page.getByRole("button", { name: "问题反馈" })).toBeVisible();
   });
 }
@@ -181,7 +181,7 @@ test("单次提交后跟随宿主进度，验证失败可重试且不会重复�
   expect(calls.filter(action => action === "start")).toHaveLength(1);
 });
 
-test("重启后直接打开客户端，删除记录后仍可单独还原配置", async ({ page }) => {
+test("重启直达已安装客户端，可以启动、取消还原或确认还原", async ({ page }) => {
   await desktop(page, undefined, [], true);
   await page.goto("/");
   await page.evaluate(() => {
@@ -189,36 +189,35 @@ test("重启后直接打开客户端，删除记录后仍可单独还原配置",
     localStorage.setItem("fixture-backup", "yes");
   });
   await page.reload();
-  const client = page.locator('.platform-card[data-platform="codex"]');
-  await expect(client).toContainText("已安装");
-  await client.click();
-  await page.getByRole("button", { name: /开始使用/ }).click();
+  const actions = page.locator(".task-actions");
+  await expect(actions.getByRole("button")).toHaveCount(2);
+  await actions.getByRole("button", { name: /开始使用/ }).click();
   await expect(page.getByText("已打开客户端。")).toBeVisible();
-  expect(await page.evaluate(() => Reflect.get(window, "setupCalls"))).not.toContain("start");
-  await page.locator("details.settings summary").click();
-  await page.evaluate(() => {
-    const confirm = window.confirm;
-    window.confirm = (() => {
-      window.confirm = confirm;
-      return Promise.resolve(false);
-    }) as unknown as typeof window.confirm;
-  });
-  await page.getByRole("button", { name: "删除安装记录" }).click();
-  await expect(page.getByRole("button", { name: /开始使用/ })).toBeVisible();
-  expect(await page.evaluate(() => Reflect.get(window, "setupCalls"))).not.toContain("forgetInstallation");
+  const restore = actions.getByRole("button", { name: "还原原配置" });
+  page.once("dialog", dialog => dialog.dismiss());
+  await restore.click();
+  const calls = await page.evaluate(() => Reflect.get(window, "setupCalls"));
+  expect(calls).not.toContain("restoreConfig");
+  expect(calls).not.toContain("start");
   page.once("dialog", dialog => dialog.accept());
-  await page.getByRole("button", { name: "删除安装记录" }).click();
-  await expect(page.getByText("已删除安装记录。")).toBeVisible();
+  await restore.click();
+  await expect(page.getByText("已还原原配置。")).toBeVisible();
   await page.reload();
+  const client = page.locator('.platform-card[data-platform="codex"]');
   await expect(client).not.toContainText("已安装");
   await client.click();
-  await expect(page.getByRole("button", { name: /开始安装/ })).toBeVisible();
-  page.once("dialog", dialog => dialog.accept());
-  await page.getByRole("button", { name: "还原连接配置" }).click();
-  await expect(page.getByText("已还原连接配置。")).toBeVisible();
+  await expect(page.getByRole("button", { name: /开始安装/ })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "还原原配置" })).toHaveCount(0);
+});
+
+test("旧安装缺少备份时仍可启动，提示还原不可用", async ({ page }) => {
+  await desktop(page, undefined, [], true);
+  await page.goto("/");
+  await page.evaluate(() => localStorage.setItem("fixture-installed", "yes"));
   await page.reload();
-  await client.click();
-  await expect(page.getByRole("button", { name: "还原连接配置" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /开始使用/ })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "还原原配置" })).toBeDisabled();
+  await expect(page.getByText("本机没有此客户端的配置备份。")).toBeVisible();
 });
 
 for (const [code, message] of [
@@ -297,18 +296,19 @@ test("点击粘贴通过桌面接口填入密钥，空文本和读取失败保�
   await expect(field).toHaveValue("example-key");
 });
 
-test("移除已保存密钥后直接回到平台卡片", async ({ page }) => {
+test("只有上次配置记录时，用户可重新安装或还原", async ({ page }) => {
   await desktop(page, undefined, [], true);
   await page.goto("/");
-  const card = page.locator('.platform-card[data-platform="codex"]');
-  await card.click();
-  page.once("dialog", dialog => dialog.accept());
-  await page.getByRole("button", { name: "移除此客户端密钥" }).click();
-  await expect(card).toBeFocused();
-  await expect(page.getByRole("status")).toHaveCount(0);
-  await card.click();
-  await expect(page.getByRole("button", { name: "开始安装" })).toBeEnabled();
-  await expect(page.getByRole("button", { name: "移除此客户端密钥" })).toHaveCount(0);
+  await page.evaluate(() => localStorage.setItem("fixture-backup", "yes"));
+  await page.reload();
+  await page.locator('.platform-card[data-platform="codex"]').click();
+  await expect(page.getByRole("heading", { name: "发现上次配置记录" })).toBeVisible();
+  const buttons = page.locator(".config-body").getByRole("button");
+  await expect(buttons).toHaveCount(2);
+  await expect(buttons.first()).toContainText("重新安装");
+  await expect(buttons.last()).toHaveText("还原原配置");
+  await buttons.first().click();
+  await expect(page.getByRole("list", { name: "安装阶段" })).toBeVisible();
 });
 
 test("等待反馈随真实操作结束，返回平台后忽略旧响应", async ({ page }) => {
