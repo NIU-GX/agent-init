@@ -26,6 +26,99 @@ pub struct Snapshot {
     can_retry: bool,
 }
 
+// 同一份声明生成 Pi 工具的枚举和任务诊断，外部字符串只允许映射到这里的静态码。
+macro_rules! setup_failures {
+    ($state:ident, $( $($code:literal)|+ => $message:expr ),+ $(,)?) => {
+        pub(super) const FAILURE_CODES: &[&str] = &[$($($code),+),+];
+
+        fn failure_message(code: &str, $state: &Snapshot) -> &'static str {
+            match code {
+                $($($code)|+ => $message,)+
+                "recoveryScriptChanged" => "配置期间恢复脚本发生变化，已停止本轮准备。",
+                "recoveryIntegrity" => "本地恢复记录或脚本未通过完整性校验，已停止准备。",
+                _ => "当前安装步骤未完成，请重试。",
+            }
+        }
+    };
+}
+
+setup_failures! { state,
+    "nativeCredentialUnavailable" => {
+        "无法使用 Gemini 客户端的凭据存储，请检查原安装和目录权限。"
+    },
+    "restoreConflict" => "恢复操作未完成，请检查恢复步骤的诊断记录。",
+    "configConflict" => "客户端配置已被修改或被环境变量覆盖，请检查当前连接设置后重试。",
+    "profileWrite" => "无法读取或合并客户端的用户配置，请检查格式和写入权限。",
+    "recordStorage" => {
+        "连接已验证，但安装记录保存失败，请检查应用数据目录的写入权限后重试。"
+    },
+    "geminiNativeOnly" => {
+        "普通 Gemini 入口目前仅支持原生协议。请使用允许 Gemini 原生接口的 Key。"
+    },
+    "unknownSource" => "找到了同名客户端，但无法核实安装来源。请检查原入口后重试。",
+    "clientVersionFailed" | "discoveryFailed" | "discoveryTimeout" => {
+        "读取客户端身份或版本失败，请检查权限后重试。"
+    },
+    "versionTooNew" => "现有版本高于发布清单的兼容范围，已保留当前安装。",
+    "updatePermission" => "系统更新器需要更高权限。请在系统中授权后重试。",
+    "updateBusy" => "系统报告文件被占用或另一项安装正在进行。释放占用后可重试。",
+    "updateRestart" => "系统更新器要求重新启动设备。重启后可继续验证。",
+    "updateTimeout" => "等待原渠道更新器超时。重试时将重新检查实际版本。",
+    "updaterBlocked" => {
+        "原渠道更新器未完成操作，请检查系统授权或关闭占用中的客户端后重试。"
+    },
+    "runtimeMissing" | "updateUnavailable" => "未找到该安装渠道支持的更新工具。",
+    "upgradeIncomplete" | "instanceChanged" => "原客户端入口或版本已变化，请重新检测。",
+    "terminalEntry" => "客户端已安装，但终端入口尚未配置。请重试。",
+    "npmEntryMissing" => {
+        "已找到原有 npm 全局安装，但对应的命令入口缺失。请修复该安装的 npm 命令链接后重试。"
+    },
+    "clientBusy" => "另一个准备任务正在更新该客户端，稍后可重试。",
+    "managedRecovery" => "应用管理目录内有待恢复的升级，请重试。",
+    "desktopAdapterMissing" => "此桌面产品缺少配置或连接验证适配。",
+    "diskFull" => "磁盘可用空间不足，请释放空间后重试。",
+    "artifactWrite" => "无法写入安装文件，请检查目录权限后重试。",
+    "digestMismatch" => "安装包校验失败，请重试。",
+    "network" | "artifactHttp" => "下载失败，请检查网络后重试。",
+    "installedModified" => "受管理的安装文件校验失败。",
+    "archive" | "archiveTool" => "安装包解压失败，请检查发布制品。",
+    "versionMismatch" => "安装包的版本与发布记录不一致。",
+    "geminiKeyGroup" => "当前 Key 分组不支持 Gemini 原生接口，发布清单没有可用的备用协议。",
+    "geminiRecoveryFailed" => {
+        "Gemini 原生接口和本次尝试的备用连接均未通过验证，可重试或更换 Key。"
+    },
+    "probeAuth" => "网关拒绝了这把 Key，请更换有效的 Token Matrix Key。",
+    "probePermission" => "这把 Key 缺少客户端调用权限，请检查平台授权。",
+    "probeQuota" => "这把 Key 的可用额度不足，请补充额度后重试。",
+    "rateLimited" => "模型服务暂时限制了请求频率，请稍后重试。",
+    "piInference" => "安装步骤中的模型请求失败，请检查网络或稍后重试。",
+    "probeModel" => "网关暂时无法提供已尝试的模型，请稍后重试。",
+    "probeTransient" => "模型服务暂时无法连接，请稍后重试。",
+    "probeRequest" => "安装助手已尝试其他配置，网关仍未接受连接。",
+    "geminiWorkspaceTrust" => "客户端未接受临时验证目录，请重试。",
+    "probeResponse" | "clientExit" | "probeTimeout" => if state.installed {
+        "安装助手已尝试修复，客户端仍未能连接。"
+    } else {
+        "客户端连接验证未完成，请检查客户端能否正常运行后重试。"
+    },
+    "skillStep" | "skillIncomplete" => match state.phase {
+        "detect" => "未能完成客户端检测，请检查安装入口后重试。",
+        "download" => "未能完成安装包下载或校验，请重试。",
+        "upgrade" => "原渠道升级步骤未完成，请检查更新器状态后重试。",
+        "install" => "客户端安装步骤未完成，请重试。",
+        "configure" => "客户端连接配置未完成，请检查配置后重试。",
+        "verify" => "客户端连接验证未完成，请重试。",
+        _ => "安装助手未完成当前平台的安装步骤，请重试。",
+    },
+}
+
+pub(super) fn known_failure(code: Option<&str>) -> Option<&'static str> {
+    FAILURE_CODES
+        .iter()
+        .copied()
+        .find(|&known| Some(known) == code)
+}
+
 pub struct Job {
     pub id: String,
     pub platform: String,
@@ -115,7 +208,23 @@ impl Job {
         }
         self.cancel_signal.send_replace(false);
         *worker = Some(tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            job.log.write(
+                "INFO",
+                "skill.start",
+                format_args!("任务={}，平台={}", job.id, job.platform),
+            );
             let result = pi::run_skill(&job, &key).await;
+            job.log.write(
+                if result.is_err() { "WARN" } else { "INFO" },
+                "skill.finish",
+                format_args!(
+                    "任务={}，结果={}，耗时={}ms",
+                    job.id,
+                    result.as_ref().err().copied().unwrap_or("ready"),
+                    started.elapsed().as_millis()
+                ),
+            );
             let mut state = job.state.lock().unwrap();
             if state.status != "running" {
                 return;
@@ -139,69 +248,22 @@ impl Job {
         }
         state.status = "failed";
         state.can_retry = code != "probeAuth";
-        state.message = match code {
-            "nativeCredentialUnavailable" => {
-                "无法使用 Gemini 客户端的凭据存储，请检查原安装和目录权限。"
-            }
-            "configConflict" => "客户端配置已被修改或被环境变量覆盖，请检查当前连接设置后重试。",
-            "profileWrite" => "无法读取或合并客户端的用户配置，请检查格式和写入权限。",
-            "recordStorage" => {
-                "连接已验证，但安装记录保存失败，请检查应用数据目录的写入权限后重试。"
-            }
-            "geminiNativeOnly" => {
-                "普通 Gemini 入口目前仅支持原生协议。请使用允许 Gemini 原生接口的 Key。"
-            }
-            "unknownSource" => "找到了同名客户端，但无法核实安装来源。请检查原入口后重试。",
-            "clientVersionFailed" | "discoveryFailed" | "discoveryTimeout" => {
-                "读取客户端身份或版本失败，请检查权限后重试。"
-            }
-            "versionTooNew" => "现有版本高于发布清单的兼容范围，已保留当前安装。",
-            "updatePermission" => "系统更新器需要更高权限。请在系统中授权后重试。",
-            "updateBusy" => "系统报告文件被占用或另一项安装正在进行。释放占用后可重试。",
-            "updateRestart" => "系统更新器要求重新启动设备。重启后可继续验证。",
-            "updateTimeout" => "等待原渠道更新器超时。重试时将重新检查实际版本。",
-            "updaterBlocked" => {
-                "原渠道更新器未完成操作，请检查系统授权或关闭占用中的客户端后重试。"
-            }
-            "runtimeMissing" | "updateUnavailable" => "未找到该安装渠道支持的更新工具。",
-            "upgradeIncomplete" | "instanceChanged" => "原客户端入口或版本已变化，请重新检测。",
-            "terminalEntry" => "客户端已安装，但终端入口尚未配置。请重试。",
-            "npmEntryMissing" => {
-                "已找到原有 npm 全局安装，但对应的命令入口缺失。请修复该安装的 npm 命令链接后重试。"
-            }
-            "clientBusy" => "另一个准备任务正在更新该客户端，稍后可重试。",
-            "managedRecovery" => "应用管理目录内有待恢复的升级，请重试。",
-            "desktopAdapterMissing" => "此桌面产品缺少配置或连接验证适配。",
-            "diskFull" => "磁盘可用空间不足，请释放空间后重试。",
-            "artifactWrite" => "无法写入安装文件，请检查目录权限后重试。",
-            "digestMismatch" => "安装包校验失败，请重试。",
-            "network" | "artifactHttp" => "下载失败，请检查网络后重试。",
-            "installedModified" => "受管理的安装文件校验失败。",
-            "archive" | "archiveTool" => "安装包解压失败，请检查发布制品。",
-            "versionMismatch" => "安装包的版本与发布记录不一致。",
-            "geminiKeyGroup" => "当前 Key 分组不支持 Gemini 原生接口，发布清单没有可用的备用协议。",
-            "geminiRecoveryFailed" => {
-                "Gemini 原生接口和本次尝试的备用连接均未通过验证，可重试或更换 Key。"
-            }
-            "probeAuth" => "网关拒绝了这把 Key，请更换有效的 Token Matrix Key。",
-            "probePermission" => "这把 Key 缺少客户端调用权限，请检查平台授权。",
-            "probeQuota" => "这把 Key 的可用额度不足，请补充额度后重试。",
-            "rateLimited" => "模型服务暂时限制了请求频率，请稍后重试。",
-            "probeModel" => "网关暂时无法提供已尝试的模型，请稍后重试。",
-            "probeTransient" => "模型服务暂时无法连接，请稍后重试。",
-            "probeRequest" => "安装助手已尝试其他配置，网关仍未接受连接。",
-            "geminiWorkspaceTrust" => "客户端未接受临时验证目录，请重试。",
-            "probeResponse" | "clientExit" | "probeTimeout" if state.installed => {
-                "安装助手已尝试修复，客户端仍未能连接。"
-            }
-            "skillStep" | "skillIncomplete" => "安装助手未完成当前平台的安装步骤，请重试。",
-            _ => "当前安装步骤未完成，请重试。",
+        let diagnostic_code = match code {
+            "recoveryScriptChanged" | "recoveryIntegrity" => code,
+            _ => known_failure(Some(code)).unwrap_or("unknown"),
         };
+        state.message = failure_message(diagnostic_code, &state);
         self.log.write(
             "WARN",
             "skill.result",
-            format_args!("步骤={}，原因={}", state.phase, state.message),
+            format_args!(
+                "任务={}，步骤={}，错误码={diagnostic_code}，原因={}",
+                self.id, state.phase, state.message
+            ),
         );
+    }
+    pub fn is_cancelled(&self) -> bool {
+        *self.cancel_signal.borrow()
     }
     pub async fn cancellation(&self) {
         let _ = self.cancel_signal.subscribe().wait_for(|v| *v).await;
@@ -246,7 +308,7 @@ impl Job {
             self.log.write(
                 "INFO",
                 "skill.action",
-                format_args!("{} 执行 {phase}", self.platform),
+                format_args!("任务={}，{} 执行 {phase}", self.id, self.platform),
             );
         }
         s.phase = phase;
@@ -269,16 +331,6 @@ impl Job {
         }
     }
 
-    pub fn retrying_protocol(&self, protocol: &str) {
-        let mut state = self.state.lock().unwrap();
-        if state.status == "running" {
-            state.message = match protocol {
-                "openai-responses" => "正在自动切换到 Responses 接口并重新验证。",
-                "openai-completions" => "正在自动切换到 Chat Completions 接口并重新验证。",
-                _ => "正在尝试原生接口并重新验证。",
-            };
-        }
-    }
     pub fn ready(&self) {
         let mut s = self.state.lock().unwrap();
         s.status = "ready";
@@ -293,5 +345,33 @@ impl Drop for Job {
         if let Some(handle) = self.worker.get_mut().unwrap().take() {
             handle.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Snapshot, failure_message, known_failure};
+
+    #[test]
+    fn model_inference_failure_keeps_a_specific_message() {
+        let state = Snapshot {
+            id: String::new(),
+            started_at: 0,
+            status: "failed",
+            phase: "detect",
+            preparation: None,
+            needs_artifacts: None,
+            downloaded: None,
+            total: None,
+            message: "",
+            installed: false,
+            can_retry: true,
+        };
+
+        assert_eq!(known_failure(Some("piInference")), Some("piInference"));
+        assert_eq!(
+            failure_message("piInference", &state),
+            "安装步骤中的模型请求失败，请检查网络或稍后重试。"
+        );
     }
 }

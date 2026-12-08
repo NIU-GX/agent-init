@@ -8,7 +8,7 @@
 | `claude` | Claude Code CLI | `GET https://token-matrix.com/v1/setup/claude` |
 | `gemini` | Antigravity CLI | `GET https://token-matrix.com/v1/setup/gemini` |
 
-每个 `family` 对应一张平台卡片。接口返回 `{"object":"sub2api.setup_skill","platform":"…","data":"…"}`，其中 `platform` 为路由末段。`data` 中的 Markdown 包含安装说明和「发布清单」。宿主按本机系统和架构读取表中的镜像、官方备用地址及 SHA-256 或 SHA-512，并核对所选工具是否出现在该家族模型的 `tools` 中。当前远程接口分别发布 Codex CLI、Claude Code 和 Antigravity CLI。
+每个 `family` 对应一张平台卡片。接口返回 `{"object":"sub2api.setup_skill","platform":"…","data":"…"}`，其中 `platform` 为路由末段。`data` 中的 Markdown 包含安装说明和「发布清单」。宿主按本机系统和架构读取表中的镜像、官方备用地址及 SHA-256 或 SHA-512，并核对所选工具是否出现在该家族模型的 `tools` 中。旧版表格清单选择 Codex CLI、Claude Code 和 Antigravity CLI。新单文件清单可在受支持的系统上选择 Codex Desktop。
 
 ## 开发与发布
 
@@ -18,11 +18,11 @@
 | --- | --- |
 | [Codex Desktop](setup-codex/SKILL.md) | Windows 使用 Microsoft Store，macOS 使用 Homebrew cask，均支持 x64 和 arm64 |
 | [Claude](setup-claude/SKILL.md) | Anthropic 官方发布存储桶中的 Claude Code 2.1.334 可执行文件 |
-| [Gemini](setup-gemini/SKILL.md) | Antigravity CLI 使用 Google 发布的 `agy` 原生制品。Gemini CLI 使用 npm 包 `@google/gemini-cli` 0.72.0 和 Node.js 24.23.0 |
+| [Gemini](setup-gemini/SKILL.md) | Antigravity CLI 使用 Google 发布的 `agy` 原生制品 |
 
-`setup-codex` 提供 Windows 和 macOS 的 Codex Desktop 安装方案。`setup-gemini` 根据模型目录中的 `tools` 选择兼容产品。两种工具均可用时，Gemini 平台优先选择 Antigravity CLI。安装日志会记录选中的客户端和 Skill 来源。
+`setup-codex` 提供 Windows 和 macOS 的 Codex Desktop 安装方案。`setup-gemini` 仅在模型目录的 `tools` 包含 `Antigravity CLI` 时提供该客户端。安装日志会记录选中的客户端和 Skill 来源。
 
-Claude Code CLI 和 Antigravity CLI 的 `lifecycle.minimum` 是可复用版本的下限，达到或高于下限的官方客户端均可复用。首次安装和低版本升级使用清单的 `version`。历史线上 Claude 和 Antigravity 清单中的 `maximum` 在宿主解析后移除。
+清单中的 `lifecycle.minimum` 和可选的 `maximum` 决定可复用版本范围，两个端点均包含在内。仅声明下限时允许更高版本。首次安装使用 `version`。宿主按发布的正文和版本范围传递安装任务。
 
 ## 本地清单的目标字段
 
@@ -49,7 +49,7 @@ Claude Code CLI 和 Antigravity CLI 的 `lifecycle.minimum` 是可复用版本�
 ```
 
 - `os` 支持 `windows`、`macos`、`linux`，`arch` 支持 `x64`、`arm64`。同一平台的不同系统可交付不同产品。
-- `kind` 取 `cli` 或 `desktop`。一个适配器 ID 绑定该客户端及形态的安装、密钥绑定、探针和启动能力。例如 Gemini Skill 的两个客户端分别使用 `antigravity-cli-gemini` 和 `gemini-cli-generative-ai`。
+- `kind` 取 `cli` 或 `desktop`。`adapter` 标识发布目标的客户端和形态。Antigravity CLI 使用 `antigravity-cli-gemini`。
 - `urls` 按主、备顺序排列，共用同一 SHA-256；额外的可信 HTTPS 重定向源写入 `redirectOrigins`。如需运行时，增加 `runtimes` 数组，每项为 `id`、三段式 `version` 和相同格式的 `artifact`。
 - `artifact.install` 和 `runtimes[].artifact.install` 指定制品的实际安装动作。`copyExecutable` 安装独立程序，`extractExecutable` 从归档提取 `member`，`extractPackage` 展开 npm 客户端包。镜像可以重命名下载文件，归档内部成员名由 Skill 固定。
 - Pi 只使用当前 Key 可调用的 GPT 模型推理，从匹配所选平台的候选中选择客户端模型。发布者无需填写候选型号或系列。
@@ -57,7 +57,7 @@ Claude Code CLI 和 Antigravity CLI 的 `lifecycle.minimum` 是可复用版本�
 
 ## 已有安装与原渠道升级
 
-宿主 0.1.1 起支持 `targets[].lifecycle`。每次准备任务从本次清单读取目标，已开始的任务保留原来的清单。下例让 Claude Code 复用 2.1.334 及更高版本，首次安装和升级使用同一目标记录里的 `version`。省略 `lifecycle` 时，Claude Code 以 `version` 为最低要求；其他客户端按精确版本匹配。
+宿主 0.1.1 起支持 `targets[].lifecycle`。每次准备任务从本次清单读取目标，已开始的任务保留原来的清单。下例让 Claude Code 复用 2.1.334 及更高版本，首次安装和升级使用同一目标记录里的 `version`。省略 `lifecycle` 时按 `version` 精确匹配。
 
 ```json
 "lifecycle": {
@@ -66,11 +66,11 @@ Claude Code CLI 和 Antigravity CLI 的 `lifecycle.minimum` 是可复用版本�
 }
 ```
 
-- CLI 支持官方 Claude 原生安装、三个已注册 CLI 的 npm 全局安装，以及应用管理的历史安装。npm 以原前缀和精确包版本更新。原生 Claude 按已安装版本核对官方发布摘要，并用实际请求验证连接。其他配置了版本上限的客户端继续按各自的兼容范围验收。
+- CLI 支持官方 Claude 原生安装、清单声明的 npm 全局安装，以及应用管理的历史安装。npm 以原前缀和精确包版本更新。原生 Claude 按已安装版本核对官方发布摘要，并用实际请求验证连接。其他配置了版本上限的客户端继续按各自的兼容范围验收。
 - Desktop 在对应系统选择一种渠道。Windows 的 `winget` 使用卸载注册表键、软件发布者和已签名入口；原渠道升级需要 WinGet 包标识。 `msstore` 使用商店产品 ID、包族名和软件包发布者。macOS 的 `homebrew` 使用 cask、Bundle ID 和签名 Team ID；原渠道升级需要匹配已安装 cask。Linux 的 `flatpak` 使用应用 ID 和安装范围内的 remote。系统更新器必须支持任务指定的目标版本。
 - Desktop 的 `lifecycle.desktop` 提供 `package`（渠道包标识）、`application`（系统应用标识）、`publisher`（签名身份或 Flatpak remote）和 `executable`（程序名）。系统渠道提供安装和更新时可以省略 `artifact`。Skill 应核对包名、实际入口和运行目录。
-- `<平台>-desktop-messages` 面向支持用户级 Claude 配置、Messages 环境变量及 `-p --output-format json` 探针的桌面程序；`<平台>-desktop-responses` 要求支持用户级 Codex 配置和 `exec --json` 探针。两者从正常用户环境打开已验证的 GUI 程序。`lifecycle.desktop.configDirectory` 指明该产品在用户主目录下实际读取的点目录（例如 `.example`），缺少普通入口配置能力时返回原因。发布者须用真实产品验证参数、配置、系统入口和模型响应。采用其他配置或探针协议的 Desktop 需要相应 Pi 扩展适配器。
-- Pi 用当前用户的命令工具检测实际入口、查询包管理器并执行安装。清单格式 2 需要宿主 0.1.3 或更高版本。包含 Gemini 备用协议的发布目录需要宿主 0.1.4 或更高版本。
+- 桌面产品的 Skill 描述配置位置、探针参数和 GUI 入口。`lifecycle.desktop.configDirectory` 指明该产品在用户主目录下读取的点目录，例如 `.example`。发布者须用真实产品验证配置、系统入口和模型响应。
+- Pi 用当前用户的命令工具检测实际入口、查询包管理器并执行安装。清单格式 2 需要宿主 0.1.3 或更高版本。
 
 ## 在本地浏览器模拟
 
@@ -80,4 +80,6 @@ Claude Code CLI 和 Antigravity CLI 的 `lifecycle.minimum` 是可复用版本�
 
 ## Pi 与宿主的边界
 
-平台 Skill 包含检测、安装、升级、用户配置和故障处理步骤。Pi 通过内置 read、write、edit 以及扩展的 run_command 在本机执行。fetch_artifact 按目标清单下载，connection_files 提供不含真实 Key 的配置草稿，verify_client 临时应用草稿并用普通客户端验证连接。探针失败时扩展恢复本轮配置，探针通过后交给桌面端记录已验证的启动入口。桌面端管理目录信任、Pi 进程、系统密钥库、任务快照及窗口操作。
+平台 Skill 描述如何检测客户端、下载并核验制品、安装或升级、备份与还原配置，以及运行客户端探针。Pi 读取任务目录中的 `setup-context.json`，使用 `read`、`write`、`edit` 和 `run_command` 执行对应步骤。需要密钥的命令通过任务凭据注入环境变量。
+
+验证时，Skill 直接运行真实客户端。桌面端核对本次挑战的探针回执与 Skill 提交的启动入口，再保存安装结果。失败后的回滚步骤由 Skill 提供。

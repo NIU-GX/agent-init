@@ -1,5 +1,6 @@
 """仅在回环地址响应桌面回归的 HTTPS 请求，不转发流量。"""
 import json
+import os
 import re
 import ssl
 import threading
@@ -7,10 +8,40 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from uuid import uuid4
 
-from agents import AGENTS, PI_MODEL, catalog, install_command, skill_markdown
+from agents import AGENTS, PI_MODEL, catalog, fixture_command, skill_markdown
 
 
 HOST = "token-matrix.com"
+
+
+def probe_args(template, ctx, entry, directory):
+    values = {"<challenge>": ctx["challenge"], "<model>": ctx["binding"]["model"],
+              "<服务根地址>": ctx["binding"]["baseUrl"].rstrip("/").removesuffix("/v1")}
+    def fill(text):
+        for token, value in values.items():
+            text = text.replace(token, value)
+        if "<" in text:
+            raise ValueError("未解析的 Skill 探针参数")
+        return text
+    call = {**template, "program": entry.get("probe", entry["program"]), "cwd": str(directory / "project"),
+            "args": [fill(arg) for arg in template["args"]]}
+    if "env" in call:
+        call["env"] = {name: fill(value) for name, value in call["env"].items()}
+    return call
+
+
+def client_answer(agent, stdout):
+    if agent == "codex":
+        events = [json.loads(line) for line in stdout.splitlines() if line.strip()]
+        if events[-1]["type"] != "turn.completed":
+            raise ValueError("Codex 回合失败")
+        return [e["item"]["text"] for e in events if e["type"] == "item.completed" and e["item"]["type"] == "agent_message"][-1]
+    reply = json.loads(stdout)
+    if agent == "claude" and reply.get("type") == "result" and reply.get("subtype") == "success" and not reply.get("is_error"):
+        return reply["result"]
+    if agent == "antigravity" and reply.get("status") == "SUCCESS" and not reply.get("error"):
+        return reply.get("structured_output", {}).get("challenge", reply.get("response"))
+    raise ValueError("客户端返回失败")
 
 
 class Gateway(ThreadingHTTPServer):
@@ -24,7 +55,8 @@ class Gateway(ThreadingHTTPServer):
         ca.issue_cert(HOST).configure_cert(tls)
         self.key = "desktop-ci-" + uuid4().hex
         self.agent = agent
-        self.bin_dir = directory / "bin"
+        self.directory = directory
+        self.install_challenge = None
         self.entry = None
         self.answers = set()
         super().__init__(("127.0.0.1", port), Handler)
@@ -76,7 +108,8 @@ class Handler(BaseHTTPRequestHandler):
         elif self.server.agent == "antigravity" and self.path.split("?")[0] == (
                 "/v1beta/models/" + AGENTS[self.server.agent][2] + ":streamGenerateContent"):
             answer = self.challenge(body)
-            data = {"candidates": [{"content": {"role": "model", "parts": [{"text": answer}]},
+            part = {"functionCall": {"name": "finish", "args": {"challenge": answer}}} if "Return a JSON object" in json.dumps(body) else {"text": answer}
+            data = {"candidates": [{"content": {"role": "model", "parts": [part]},
                                     "finishReason": "STOP", "index": 0}]}
             self.reply("data: " + json.dumps(data) + "\n\n", "text/event-stream")
         else:
@@ -88,46 +121,72 @@ class Handler(BaseHTTPRequestHandler):
         if not body.get("tools"):
             delta["content"] = '{"candidate":1}'
         else:
-            # 根据本次会话里实际完成的工具调用返回下一步，失败直接暴露给测试。
-            calls = [call for msg in body["messages"] for call in msg.get("tool_calls", [])]
-            previous = calls[-1]["function"]["name"] if calls else None
-            result = body["messages"][-1]["content"]
-            if previous is None and self.server.agent == "codex":
-                name, args = "run_command", {"command": install_command("codex")}
-            elif previous is None:
-                name, args = "fetch_artifact", {}
-            elif previous == "fetch_artifact":
-                artifact = json.loads(result)
-                source = Path(artifact["file"])
-                assert source.is_absolute() and re.fullmatch("[a-f0-9]{64}|[a-f0-9]{128}", source.name)
-                name = "run_command"
-                args = {"command": install_command(self.server.agent, str(source), artifact["install"], self.server.bin_dir)}
-            elif previous == "run_command":
-                result = json.loads(result)
-                if result["code"] == 0:
-                    self.server.entry = json.loads(result["stdout"])
-                    name, args = "connection_files", {}
-                else:
-                    print("安装命令失败", result["stderr"], flush=True)
-                    name, args = "setup_failure", {"cause": "updateUnavailable"}
-            elif previous == "connection_files":
-                info = json.loads(result)
-                assert info["drafts"]
-                name, args = "verify_client", self.server.entry
+            try:
+                call = self.next_call(body)
+            except (ValueError, KeyError, AssertionError, IndexError) as error:
+                print("Pi 夹具失败", str(error).replace(self.server.key, "***"), flush=True)
+                call = "setup_failure", {"cause": "probeResponse"}
+            if call:
+                name, args = call
+                delta["tool_calls"] = [{"index": 0, "id": "call_" + uuid4().hex, "type": "function",
+                                        "function": {"name": name, "arguments": json.dumps(args)}}]
+                stop = "tool_calls"
             else:
-                print("客户端验收失败", result, flush=True)
-                name, args = "setup_failure", {"cause": "probeResponse"}
-            print("Pi", name, flush=True)
-            delta["tool_calls"] = [{"index": 0, "id": "call_" + uuid4().hex, "type": "function",
-                                    "function": {"name": name, "arguments": json.dumps(args)}}]
-            stop = "tool_calls"
+                delta["content"] = "完成"
         def chunk(value, finish):
             return json.dumps({"id": "ci", "object": "chat.completion.chunk", "created": 1,
                                "model": PI_MODEL, "choices": [{"index": 0, "delta": value, "finish_reason": finish}]})
         self.reply(f"data: {chunk(delta, None)}\n\ndata: {chunk({}, stop)}\n\ndata: [DONE]\n\n", "text/event-stream")
 
+    def next_call(self, body):
+        calls = [c["function"] for msg in body["messages"] for c in msg.get("tool_calls", [])]
+        result = body["messages"][-1]["content"]
+        if not calls:
+            return "read", {"path": "active-skill/SKILL.md"}
+        last = calls[-1]
+        args = json.loads(last["arguments"])
+        if last["name"] == "read" and args["path"].endswith("SKILL.md"):
+            # 从实际读到的正文取得直接调用模板，避免用网关的固定参数掩盖 Skill 回归。
+            examples = [json.loads(block) for block in re.findall(r"```json\s*\n(.*?)\n```", result, re.S)]
+            self.server.probe_template, = [doc for doc in examples if isinstance(doc, dict) and "program" in doc and "args" in doc]
+            return "read", {"path": "setup-context.json"}
+        if last["name"] == "read":
+            ctx = json.loads(result)
+            assert ctx["platform"] == self.server.agent
+            assert ctx["operation"] == "install"
+            self.server.context = ctx
+            self.server.install_challenge = ctx["challenge"]
+            return "run_command", {"command": fixture_command("prepare", self.server.directory)}
+        ctx = self.server.context
+        result_file = {"path": "skill-result.json", "content": json.dumps({"challenge": ctx["challenge"]})}
+        if last["name"] == "write":
+            if args["path"] == "skill-result.json":
+                return None
+            return "run_command", {"command": fixture_command("configure", self.server.directory), "credential": True}
+        if last["name"] != "run_command":
+            raise ValueError("未知工具步骤")
+        output = json.loads(result)
+        if output["code"] != 0:
+            raise ValueError("命令失败：" + output["stderr"][-500:])
+        if args.get("command") == fixture_command("prepare", self.server.directory):
+            self.server.entry = json.loads(output["stdout"])
+            suffix = "ps1" if os.name == "nt" else "sh"
+            cleanup = fixture_command("cleanup", self.server.directory)
+            return "write", {"path": str(Path(ctx["root"]) / f"skill-offline-{ctx['platform']}.{suffix}"),
+                             "content": cleanup + ("\nexit $LASTEXITCODE\n" if os.name == "nt" else "\n")}
+        if args.get("credential"):
+            return "run_command", probe_args(self.server.probe_template, ctx, self.server.entry, self.server.directory)
+        challenge = ctx["challenge"]
+        if args.get("program"):
+            if challenge not in self.server.answers or client_answer(ctx["platform"], output["stdout"]) != challenge:
+                raise ValueError("缺少本次客户端网关请求或回答不匹配")
+            return "run_command", {"command": fixture_command("commit", self.server.directory)}
+        assert args.get("command") == fixture_command("commit", self.server.directory)
+        result_file["content"] = json.dumps({"entry": self.server.entry, "challenge": challenge})
+        return "write", result_file
+
     def challenge(self, body):
-        match = re.search(r"Reply with only ((?:OK|terminal)-[0-9a-f]+)", json.dumps(body))
+        match = re.search(r"(?:Reply with only |challenge equal to )((?:OK|terminal)-[A-Za-z0-9_-]+)", json.dumps(body))
         if not match:
             raise ValueError("请求缺少本次验收口令")
         self.server.answers.add(match[1])

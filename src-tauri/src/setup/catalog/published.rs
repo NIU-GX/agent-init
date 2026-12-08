@@ -4,10 +4,14 @@ use serde_json::{Value, json};
 
 // 网关的 data 是 Markdown。只从“发布清单”读取目标，说明正文可能含有示例命令和网址。
 pub(super) fn bundle(markdown: &str) -> Result<Bundle> {
-    let markdown = markdown.replace("\r\n", "\n");
-    let (instructions, release) = markdown
-        .split_once("\n## 发布清单\n")
-        .ok_or("invalidManifest")?;
+    let offset = markdown
+        .split_inclusive('\n')
+        .take_while(|line| line.trim_end() != "## 发布清单")
+        .map(str::len)
+        .sum();
+    let (instructions, section) = markdown.split_at(offset);
+    let (_, release) = section.split_once('\n').ok_or("invalidManifest")?;
+    let release = release.replace("\r\n", "\n");
     if instructions.trim().is_empty() {
         return Err("invalidSkill");
     }
@@ -20,7 +24,7 @@ pub(super) fn bundle(markdown: &str) -> Result<Bundle> {
         }
         return Ok(Bundle {
             manifest,
-            instructions: instructions.trim_end().into(),
+            instructions: instructions.into(),
         });
     }
     let field = |prefix: &str| {
@@ -33,13 +37,10 @@ pub(super) fn bundle(markdown: &str) -> Result<Bundle> {
     let product = quoted(product_line)?;
     let version = after(product_line, "目标版本 ")?;
     let minimum = after(product_line, "minimum ")?;
-    let maximum = if matches!(product, "claude-code" | "antigravity-cli")
-        && !product_line.contains("maximum ")
-    {
-        None
-    } else {
-        Some(after(product_line, "maximum ")?)
-    };
+    let maximum = product_line
+        .split_once("maximum ")
+        .map(|(_, text)| quoted(text))
+        .transpose()?;
     let channels: Vec<_> = product_line
         .split_once("渠道 ")
         .ok_or("invalidManifest")?
@@ -99,7 +100,7 @@ pub(super) fn bundle(markdown: &str) -> Result<Bundle> {
     }
     Ok(Bundle {
         manifest: json!({"targets": targets}),
-        instructions: instructions.trim().to_owned(),
+        instructions: instructions.to_owned(),
     })
 }
 

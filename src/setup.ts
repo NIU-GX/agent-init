@@ -132,6 +132,7 @@ const messages: Record<string, string> = {
   rateLimited: "请求过于频繁，请稍后重试。",
   network: "暂时无法连接服务，请检查网络后重试。",
   protocol: "服务返回的信息有误，请稍后重试。",
+  recoveryIntegrity: "本地恢复记录或脚本未通过完整性校验。",
   digestMismatch: "安装信息校验失败，请稍后重试。",
   storage: "暂时无法访问系统密钥库，请检查后重试。",
   unavailable: "暂未提供适用于此设备的安装方案。",

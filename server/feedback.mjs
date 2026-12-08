@@ -37,6 +37,20 @@ function reply(res, status, body = {}) {
   res.end(JSON.stringify(body));
 }
 
+function taskSnapshot(task) {
+  if (!task) return null;
+  const snapshot = { phase: task.phase, status: task.status, message: task.message };
+  if (typeof task.id === "string" && /^[a-zA-Z0-9._-]{1,128}$/.test(task.id)) snapshot.id = task.id;
+  for (const field of ["startedAt", "downloaded", "total"]) {
+    if (Number.isSafeInteger(task[field]) && task[field] >= 0) snapshot[field] = task[field];
+  }
+  for (const field of ["installed", "canRetry", "needsArtifacts"]) {
+    if (typeof task[field] === "boolean") snapshot[field] = task[field];
+  }
+  if (["install", "upgrade", "reuse"].includes(task.preparation)) snapshot.preparation = task.preparation;
+  return snapshot;
+}
+
 function valid(report) {
   const optionalString = (v, max) => v === null || (typeof v === "string" && v.length <= max);
   return report?.schemaVersion === 1 && stages.has(report.stage) &&
@@ -87,7 +101,7 @@ export function feedbackServer(directory, authenticate = verifyKey) {
         keyFingerprint: createHash("sha256").update(key).digest("hex").slice(0, 16),
         schemaVersion: 1, appVersion: report.appVersion, host: { os: report.host.os, arch: report.host.arch },
         platform: report.platform, family: report.family ?? null, stage: report.stage, elapsedSeconds: report.elapsedSeconds,
-        task: report.task && { phase: report.task.phase, status: report.task.status, message: report.task.message },
+        task: taskSnapshot(report.task),
         piModel: report.piModel, clientModel: report.clientModel, categories: [...new Set(report.categories ?? [])], description: report.description, logs: report.logs,
       };
       const content = JSON.stringify(record, (_field, value) =>

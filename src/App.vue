@@ -23,7 +23,7 @@ function toolLabel(platform: Platform) {
   if (platform.kind === "desktop") return platform.tool + " 桌面版";
   return /\bCLI$/i.test(platform.tool) ? platform.tool : platform.tool + " CLI";
 }
-type Operation = "start" | "connect" | "paste" | "retry" | "cancel" | "launch" | "directory" | "remove" | "forget" | "restoreConfig";
+type Operation = "start" | "connect" | "paste" | "retry" | "cancel" | "launch" | "forget" | "restoreConfig";
 const platforms = ref<Platform[]>([]);
 const connected = ref(false);
 const editingKey = ref(true);
@@ -32,7 +32,7 @@ const catalogMessage = ref("");
 const catalogCanRetry = ref(true);
 const catalogLoading = ref(desktop);
 const selected = ref<Platform | null>(null);
-const saved = ref(false);
+const statusReadFailed = ref(false);
 const key = ref("");
 const error = ref("");
 const notice = ref("");
@@ -40,7 +40,6 @@ const pending = ref<Operation | null>(null);
 const busy = computed(() => pending.value !== null);
 const readingPlatform = ref(false);
 const task = ref<SetupTask | null>(null);
-const directory = ref<string | null>(null);
 const input = ref<HTMLInputElement | null>(null);
 const title = ref<HTMLElement | null>(null);
 const cards = ref<HTMLElement | null>(null);
@@ -109,8 +108,11 @@ async function connect(value: string | null) {
 async function restore() {
   catalogLoading.value = true;
   error.value = "";
-  try { await connect(null); }
-  catch (cause) {
+  try {
+    await connect(null);
+    const installed = platforms.value.filter(platform => platform.remembered);
+    if (installed.length === 1) await select(installed[0]!);
+  } catch (cause) {
     connected.value = false;
     editingKey.value = true;
     platforms.value = [];
@@ -153,13 +155,12 @@ onMounted(async () => {
 });
 onUnmounted(() => { active = false; clearTimeout(timer); stopImports(); });
 
-function setTask(next: SetupTask | null) {
+function setTask(next: SetupTask | null, newlyInstalled = false) {
   clearTimeout(timer);
   task.value = next;
   if (next?.status === "ready" && selected.value) {
-    saved.value = true;
     selected.value.remembered = true;
-    selected.value.canRestore = true;
+    if (newlyInstalled) selected.value.canRestore = true;
   }
   if (!active || next?.status !== "running") return;
   const generation = viewGeneration;
@@ -170,7 +171,7 @@ function setTask(next: SetupTask | null) {
       const current = await setup.snapshot(next.id);
       if (active && generation === viewGeneration && task.value === nextView) {
         error.value = "";
-        setTask(current);
+        setTask(current, current.status === "ready");
       }
     } catch (cause) {
       if (active && generation === viewGeneration && task.value === nextView) {
@@ -186,22 +187,23 @@ async function select(platform: Platform) {
   const generation = ++viewGeneration;
   readingPlatform.value = desktop && Boolean(platform.id);
   selected.value = platform;
-  saved.value = false;
+  statusReadFailed.value = false;
   key.value = "";
   error.value = "";
   notice.value = "";
-  directory.value = null;
   setTask(null);
   await nextTick();
   title.value?.focus();
   if (!readingPlatform.value) return;
   try {
-    const [hasKey, existing] = await Promise.all([setup.hasKey(platform.id), setup.task(platform)]);
+    const existing = await setup.task(platform);
     if (generation !== viewGeneration) return;
-    saved.value = hasKey;
     setTask(existing);
   } catch (cause) {
-    if (generation === viewGeneration) error.value = describeError(cause);
+    if (generation === viewGeneration) {
+      statusReadFailed.value = true;
+      error.value = describeError(cause);
+    }
   } finally {
     if (generation === viewGeneration) {
       readingPlatform.value = false;
@@ -271,27 +273,15 @@ function taskAction(operation: "retry" | "cancel") {
 
 function launch() {
   const id = task.value?.id;
-  if (id) void run("launch", async () => { await setup.launch(id, directory.value); notice.value = "已打开客户端。"; });
-}
-
-function removeKey() {
-  const platform = selected.value;
-  if (!platform) return;
-  void run("remove", async () => {
-    if (!await window.confirm("移除此平台在本机保存的密钥？已安装的客户端会保留。")) return;
-    await setup.removeKey(platform.id);
-    platform.remembered = false;
-    if (platform.id === "gemini") platform.canRestore = false;
-    await back();
-  });
+  if (id) void run("launch", async () => { await setup.launch(id, null); notice.value = "已打开客户端。"; });
 }
 
 function manageInstallation(operation: "forget" | "restoreConfig") {
   const platform = selected.value;
+  if (!platform) return;
   const prompt = operation === "forget"
     ? "删除此客户端的安装记录？客户端、当前配置和还原备份会保留。"
-    : "还原安装助手修改前的连接配置，并清除此客户端的安装记录和助手密钥？";
-  if (!platform) return;
+    : `使用本机备份还原「${toolLabel(platform)}」的连接配置？旧版备份可能对应首次安装前的配置。还原后会清除此客户端的安装记录和助手密钥。`;
   void run(operation, async () => {
     if (!await window.confirm(prompt)) return;
     if (operation === "forget") {
@@ -299,12 +289,12 @@ function manageInstallation(operation: "forget" | "restoreConfig") {
     } else {
       await setup.restoreConfig(platform.id);
       platform.canRestore = false;
-      saved.value = false;
     }
     platform.remembered = false;
     platform.recordUnreadable = false;
+    statusReadFailed.value = false;
     setTask(null);
-    notice.value = operation === "forget" ? "已删除安装记录。" : "已还原连接配置。";
+    notice.value = operation === "forget" ? "已删除安装记录。" : "已还原原配置。";
   });
 }
 
@@ -379,7 +369,7 @@ function cancelReplace() {
       </section>
       <section v-else-if="!selected" aria-label="平台目录">
         <div ref="cards" class="platforms" :aria-busy="catalogLoading">
-          <button v-for="platform in platforms" :key="platform.family" class="platform-card"
+          <button v-for="platform in platforms" :key="`${platform.family}-${platform.id}`" class="platform-card"
             :data-platform="platform.id" :data-family="platform.family" :data-kind="platform.kind"
             :disabled="catalogLoading" @click="select(platform)">
             <span class="platform-art" aria-hidden="true">
@@ -416,20 +406,21 @@ function cancelReplace() {
             </div>
           </div>
           <div v-if="!task" class="config-body">
-            <h1 ref="title" tabindex="-1">连接配置</h1>
+            <h1 ref="title" tabindex="-1">{{ readingPlatform ? '客户端状态' : statusReadFailed ? '无法读取安装状态' : selected.canRestore ? '发现上次配置记录' : selected.available ? '准备安装' : '暂无安装方案' }}</h1>
             <p v-if="readingPlatform" class="feedback" role="status"><span class="spinner" aria-hidden="true"></span>正在读取平台状态…</p>
             <div v-else class="key-form">
-              <p>将复用已有客户端，按需安装或升级，并更新它的用户连接配置。验证会消耗少量模型额度。</p>
-              <p v-if="selected.available && selected.skillSource === 'local'" class="feedback" role="status">开发模式，已选用本地 Skill。</p>
-              <p v-if="!selected.available" class="feedback" role="status">{{ selected.unavailableReason || "暂未提供适用于此设备的安装方案。" }}</p>
+              <p v-if="!statusReadFailed && selected.canRestore">当前连接尚未验证。{{ selected.available ? '可以重新安装并验证连接，也可以尝试还原上次安装前的配置。' : '可以尝试还原上次安装前的配置。' }}</p>
+              <p v-else-if="!statusReadFailed && selected.available">将复用已有客户端，按需安装或升级。验证连接会消耗少量模型额度。</p>
+              <p v-if="!selected.available" class="feedback" role="status">{{ selected.unavailableReason || "暂无适用于此设备的安装方案。" }}</p>
               <p v-if="error" class="error" role="alert">{{ error }}</p>
               <p v-if="notice" class="feedback" role="status">{{ notice }}</p>
-              <ActionButton class="primary" :disabled="busy || !selected.available" :loading="pending === 'start'"
-                pending-label="正在准备安装" @click="start">开始安装 <span aria-hidden="true">→</span></ActionButton>
-              <ActionButton v-if="saved" class="link" :disabled="busy" :loading="pending === 'remove'"
-                pending-label="正在移除密钥" @click="removeKey">移除此客户端密钥</ActionButton>
-              <ActionButton v-if="selected.canRestore" class="link" :disabled="busy" :loading="pending === 'restoreConfig'"
-                pending-label="正在还原" @click="manageInstallation('restoreConfig')">还原连接配置</ActionButton>
+              <div class="actions" v-if="statusReadFailed || selected.available || selected.canRestore">
+                <button v-if="statusReadFailed" class="secondary" :disabled="busy" @click="select(selected)">重新读取状态</button>
+                <ActionButton v-else-if="selected.available" class="primary" :disabled="busy" :loading="pending === 'start'"
+                  pending-label="正在准备安装" @click="start">{{ selected.canRestore ? '重新安装' : '开始安装' }} <span aria-hidden="true">→</span></ActionButton>
+                <ActionButton v-if="selected.canRestore" class="secondary" :disabled="busy" :loading="pending === 'restoreConfig'"
+                  pending-label="正在还原" @click="manageInstallation('restoreConfig')">还原原配置</ActionButton>
+              </div>
               <button v-if="selected.recordUnreadable" class="link" :disabled="busy" @click="manageInstallation('forget')">删除安装记录</button>
             </div>
           </div>
@@ -445,18 +436,23 @@ function cancelReplace() {
             </div>
             <p v-if="error" class="error" role="alert">{{ error }}</p>
             <div class="actions task-actions">
-              <ActionButton v-if="ready" class="primary" :disabled="busy" :loading="pending === 'launch'"
-                pending-label="正在打开客户端" @click="launch">开始使用 <span aria-hidden="true">↗</span></ActionButton>
+              <template v-if="ready">
+                <ActionButton class="primary" :disabled="busy" :loading="pending === 'launch'"
+                  pending-label="正在打开客户端" @click="launch">开始使用 <span aria-hidden="true">↗</span></ActionButton>
+                <ActionButton class="secondary" :disabled="busy || !selected.canRestore" :loading="pending === 'restoreConfig'"
+                  pending-label="正在还原" @click="manageInstallation('restoreConfig')">还原原配置</ActionButton>
+              </template>
               <template v-else-if="stopped">
                 <ActionButton v-if="task.canRetry" class="primary" :disabled="busy" :loading="pending === 'retry'"
                   pending-label="正在重试" @click="taskAction('retry')">重试</ActionButton>
                 <button class="link" :disabled="busy" @click="replaceKey">返回密钥页</button>
-                <button v-if="selected.canRestore" class="link" :disabled="busy" @click="manageInstallation('restoreConfig')">还原连接配置</button>
+                <button v-if="selected.canRestore" class="link" :disabled="busy" @click="manageInstallation('restoreConfig')">还原原配置</button>
                 <button v-if="selected.remembered" class="link" :disabled="busy" @click="manageInstallation('forget')">删除安装记录</button>
               </template>
               <ActionButton v-else class="secondary cancel-task" :disabled="busy" :loading="pending === 'cancel'"
                 pending-label="正在取消" @click="taskAction('cancel')">取消任务</ActionButton>
             </div>
+            <p v-if="ready && !selected.canRestore" class="feedback">本机没有此客户端的配置备份。</p>
             <p v-if="notice" role="status" class="feedback">{{ notice }}</p>
           </div>
           <ol v-if="task && !ready" class="task-steps" aria-label="安装阶段">
@@ -472,31 +468,6 @@ function cancelReplace() {
               {{ phase.name }}
             </li>
           </ol>
-          <details v-if="ready" class="settings">
-              <summary>
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M3 7h5m4 0h9M3 17h10m4 0h4"/><circle cx="10" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></svg>
-                客户端管理
-              </summary>
-              <div class="settings-actions">
-                <ActionButton class="link" :disabled="busy" :loading="pending === 'directory'" pending-label="正在选择目录"
-                  @click="run('directory', async () => { directory = await setup.chooseDirectory() ?? directory; })">
-                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5h7l2 3h9v11H3z" /></svg>选择项目目录
-                </ActionButton>
-                <small v-if="directory" class="path">{{ directory }}</small>
-                <button v-if="selected.available" class="link" :disabled="busy" @click="start">重新配置客户端</button>
-                <ActionButton v-if="selected.canRestore" class="link" :disabled="busy" :loading="pending === 'restoreConfig'"
-                  pending-label="正在还原" @click="manageInstallation('restoreConfig')">还原连接配置</ActionButton>
-                <ActionButton class="link" :disabled="busy" :loading="pending === 'forget'"
-                  pending-label="正在删除" @click="manageInstallation('forget')">删除安装记录</ActionButton>
-                <button class="link" :disabled="busy" @click="replaceKey">
-                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="9" r="4"/><path d="m11 12 8 8 2-2-2-2 1-1-2-2"/></svg>更换密钥
-                </button>
-                <ActionButton class="link remove-key" :disabled="busy" :loading="pending === 'remove'"
-                  pending-label="正在移除密钥" @click="removeKey">
-                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7"/></svg>移除此客户端密钥
-                </ActionButton>
-              </div>
-          </details>
         </div>
       </section>
     </main>

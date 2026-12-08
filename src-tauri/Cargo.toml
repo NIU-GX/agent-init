@@ -20,6 +20,8 @@ tauri-build = { version = "2", features = [] }
 [features]
 # 仅 CI 测试包读取一次性 HTTPS 网关的证书。
 desktop-e2e = []
+# 本机候选构建直接读取工作区三个 Skill。
+local-skills = []
 
 [dependencies]
 tauri = { version = "2", features = [] }
@@ -44,6 +46,7 @@ flate2 = "1"
 tar = "0.4"
 
 [target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_Environment", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 winreg = "0.55"
 keyring = { version = "3", features = ["windows-native"] }
 

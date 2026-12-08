@@ -51,9 +51,12 @@ test("反馈使用 Bearer 鉴权，只有已保存的脱敏报告返回编号", 
     assert.equal(JSON.parse(saved).logs, report.logs);
     assert.equal(JSON.parse(saved).keyFingerprint.length, 16);
     assert.equal(JSON.parse(saved).family, null);
-    const qualified = await post(key, { ...report, platform: "codex", family: "gpt" });
+    const task = { id: "agent-init-pi-Ab12", phase: "download", status: "running", message: "下载中",
+      startedAt: 123456, preparation: "upgrade", downloaded: 0, total: 100, installed: false, canRetry: false, needsArtifacts: true };
+    const qualified = await post(key, { ...report, platform: "codex", family: "gpt", task: { ...task, rawOutput: "private" } });
     assert.equal(qualified.status, 201);
     const stored = JSON.parse(await readFile(join(dir, (await qualified.json()).id + ".json"), "utf8"));
+    assert.deepEqual(stored.task, task);
     assert.equal(stored.platform, "codex");
     assert.equal(stored.family, "gpt");
   } finally {

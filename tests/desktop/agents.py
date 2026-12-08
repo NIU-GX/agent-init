@@ -14,7 +14,8 @@ PI_MODEL = "gpt-5.4"
 AGENTS = {
     "codex": ("Codex", "gpt", PI_MODEL),
     "claude": ("Claude Code", "claude", "claude-sonnet-4-6"),
-    "antigravity": ("Antigravity CLI", "gemini", "gemini-2.5-pro"),
+    # 干净 HOME 中 1.5.23 的原生默认模型；回环网关仅接受此路由。
+    "antigravity": ("Antigravity CLI", "gemini", "gemini-3.1-pro-preview"),
 }
 
 
@@ -60,12 +61,8 @@ def place_client(agent, artifact, install, bin_dir):
     return {"program": str(dest)}
 
 
-def install_command(agent, artifact=None, install=None, bin_dir=None):
-    if agent == "codex":
-        args = [sys.executable, str(Path(__file__).resolve().with_name("codex_desktop.py"))]
-    else:
-        args = [sys.executable, str(Path(__file__).resolve()), agent, artifact, install["operation"],
-                install.get("member", "-"), str(bin_dir)]
+def fixture_command(action, directory):
+    args = [sys.executable, str(Path(__file__).with_name("fixture_client.py").resolve()), action, str(directory)]
     if os.name == "nt":
         return "& " + " ".join("'" + arg.replace("'", "''") + "'" for arg in args)
     return shlex.join(args)
@@ -77,7 +74,7 @@ def live_terminal_request(agent, challenge, cwd, model):
     if agent == "claude":
         args = ["claude", "-p", prompt, "--output-format", "json", "--no-session-persistence", "--strict-mcp-config"]
     elif agent == "antigravity":
-        args = ["agy", "--model", "gemini-api://" + model, "-p", prompt, "--output-format", "json",
+        args = ["agy", "-p", prompt, "--output-format", "json",
                 "--print-timeout", "75s"]
     else:
         raise ValueError(agent)
@@ -126,7 +123,7 @@ def terminal_request(agent, challenge, cwd, env, log):
     prompt = f'"Reply with only {challenge}"'
     commands = {
         "claude": f"claude -p {prompt} --output-format json --no-session-persistence --strict-mcp-config",
-        "antigravity": f"agy --model gemini-api://{AGENTS[agent][2]} -p {prompt} --output-format json --print-timeout 75s",
+        "antigravity": f"agy -p {prompt} --output-format json --print-timeout 75s",
     }
     if os.name == "nt":
         # cmd /c 直接解析剩余命令行。避免 list2cmdline 转义带空格提示词的引号。
@@ -146,8 +143,3 @@ def terminal_request(agent, challenge, cwd, env, log):
     log.write(result.stdout)
     result.check_returncode()
     return read_reply(agent, result.stdout)
-
-
-if __name__ == "__main__":
-    agent, artifact, operation, member, directory = sys.argv[1:]
-    print(json.dumps(place_client(agent, artifact, {"operation": operation, "member": member}, Path(directory))))

@@ -60,13 +60,6 @@ pub(super) const CLIENTS: &[Client] = &[
         kind: "cli",
         family: "gemini",
     },
-    Client {
-        id: "gemini",
-        tool: "Gemini CLI",
-        product: "gemini-cli",
-        kind: "cli",
-        family: "gemini",
-    },
 ];
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -117,7 +110,7 @@ impl Target {
         let protocol = match self.product.as_str() {
             "codex-desktop" | "codex" => "responses",
             "claude-code" => "messages",
-            "gemini-cli" | "antigravity-cli" => "gemini",
+            "antigravity-cli" => "gemini",
             _ => return false,
         };
         if self.connection.protocol != protocol {
@@ -149,16 +142,11 @@ impl Target {
     pub fn bounds(&self) -> Result<(semver::Version, Option<semver::Version>), &'static str> {
         let parse = |s: &str| semver::Version::parse(s).map_err(|_| "invalidManifest");
         let target = parse(&self.version)?;
-        let open_ended = self.kind == "cli"
-            && matches!(self.product.as_str(), "claude-code" | "antigravity-cli");
         let Some(policy) = &self.lifecycle else {
-            return Ok((target.clone(), (!open_ended).then_some(target)));
+            return Ok((target.clone(), Some(target)));
         };
         let min = parse(&policy.minimum)?;
         let max = policy.maximum.as_deref().map(parse).transpose()?;
-        if !open_ended && max.is_none() {
-            return Err("invalidManifest");
-        }
         let mut channels = HashSet::new();
         let desktop = self.kind == "desktop";
         if target < min
@@ -213,7 +201,7 @@ impl Target {
                 return Err("invalidManifest");
             }
         }
-        Ok((min, if open_ended { None } else { max }))
+        Ok((min, max))
     }
 }
 
@@ -376,35 +364,10 @@ impl Bundle {
         product: &str,
         kind: &str,
     ) -> super::Result<ResolvedSkill> {
-        let (record, mut target) = self.match_target(platform, product, kind)?;
+        let (record, target) = self.match_target(platform, product, kind)?;
         let mut selected = record.clone();
         selected["product"] = serde_json::json!(target.product);
         // Pi 用 name 建立任务目录。目录名和凭据条目都绑定宿主已识别的工具。
-        if target.kind == "cli"
-            && matches!(target.product.as_str(), "claude-code" | "antigravity-cli")
-        {
-            // 老网关发布的步骤会等待已移除的 helperCommand。制品仍取本次发布记录。
-            if target.product == "claude-code"
-                && self.instructions.contains("apiKeyHelper")
-                && self.instructions.contains("helperCommand")
-            {
-                let mut lines: Vec<_> = self
-                    .instructions
-                    .lines()
-                    .filter(|line| {
-                        !line.contains("apiKeyHelper") && !line.contains("helperCommand")
-                    })
-                    .collect();
-                lines.push("调用 connection_files 获取含 ANTHROPIC_AUTH_TOKEN 占位符的 settings.json 草稿，用 verify_client 提交入口和实际版本并验证连接。");
-                self.instructions = lines.join("\n");
-            }
-            if let Some(policy) = target.lifecycle.as_mut() {
-                policy.maximum = None;
-            }
-            if let Some(policy) = selected["lifecycle"].as_object_mut() {
-                policy.remove("maximum");
-            }
-        }
         self.manifest["targets"] = serde_json::json!([selected]);
         self.manifest["name"] = serde_json::json!(format!("setup-{platform}"));
         self.manifest["platform"] = serde_json::json!(platform);

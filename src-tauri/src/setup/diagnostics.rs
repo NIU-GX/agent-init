@@ -8,6 +8,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+const RECENT_LINES: usize = 1024;
+const REPORT_BYTES: usize = 192 * 1024;
 const MAX_BYTES: u64 = 128 * 1024;
 
 pub struct Diagnostics {
@@ -58,19 +60,28 @@ impl Diagnostics {
                 "WARN [log.file] 写入失败，日志仍输出到开发终端"
             );
         }
-        if recent.len() == 256 {
+        if recent.len() == RECENT_LINES {
             recent.pop_front();
         }
         recent.push_back(line);
     }
 
-    pub(super) fn report(&self) -> String {
-        self.recent
-            .lock()
-            .expect("诊断记录锁")
-            .iter()
-            .map(String::as_str)
-            .collect()
+    pub(super) fn report(&self, key: &str) -> String {
+        let recent = self.recent.lock().expect("诊断记录锁");
+        let mut lines = Vec::new();
+        let mut remaining = REPORT_BYTES;
+        for line in recent.iter().rev() {
+            let safe = line.replace(key, "[已隐藏]");
+            // 整份反馈还有任务、模型和描述字段，按 JSON 转义后的字节数预留空间。
+            let encoded = serde_json::to_vec(&safe).expect("日志字符串").len() - 2;
+            if encoded > remaining {
+                break;
+            }
+            remaining -= encoded;
+            lines.push(safe);
+        }
+        lines.reverse();
+        lines.concat()
     }
 
     pub(super) fn record_models(
@@ -160,7 +171,7 @@ mod tests {
                 .unwrap()
                 .contains("本次启动")
         );
-        let lines = current.report();
+        let lines = current.report("secret-value");
         assert!(lines.contains("本次启动") && !lines.contains("前次启动"));
         current.record_models("codex", "claude", "other-pi", None, "secret-value");
         let models = current.report_models("codex", "gpt");
@@ -174,6 +185,19 @@ mod tests {
         );
         current.clear_all_models();
         assert!(current.report_models("codex", "claude").pi_model.is_none());
+    }
+
+    #[test]
+    fn report_keeps_recent_complete_lines_within_encoded_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = Diagnostics::new(directory.path());
+        let lines = [
+            format!("old{}\n", "\"".repeat(REPORT_BYTES / 2)),
+            "key\n".into(),
+            "最新\n".into(),
+        ];
+        log.recent.lock().unwrap().extend(lines);
+        assert_eq!(log.report("key"), "[已隐藏]\n最新\n");
     }
 
     #[test]

@@ -146,6 +146,7 @@ def test_installed(agent, executable, directory, output):
         combined = directory / "roots.pem"
         combined.write_bytes(gateway.cert.read_bytes() + Path(certifi.where()).read_bytes())
         result = output / "ui.json"
+        result.unlink(missing_ok=True)
         env = os.environ.copy()
         env.update(PATH=str(binary_dir) + os.pathsep + env["PATH"],
                    CLAUDE_CONFIG_DIR=str(directory / "claude-profile"),
@@ -164,7 +165,7 @@ def test_installed(agent, executable, directory, output):
                 ui = wait_for_ui(app, result)
                 if ui.get("ready") is not True:
                     raise RuntimeError(ui.get("error", "客户端未就绪"))
-                if not any(a.startswith("OK-") for a in gateway.answers):
+                if gateway.install_challenge not in gateway.answers:
                     raise AssertionError("网关未收到安装流程中的真实客户端探针")
                 if agent == "codex":
                     if not gateway.entry:

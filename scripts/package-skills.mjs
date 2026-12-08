@@ -68,12 +68,12 @@ export function validateManifest(manifest, directory) {
     seen.add(binding);
     requireValue(['cli', 'desktop'].includes(target.kind) && matches(target.product, id), '目标产品或形态无效');
     requireValue(matches(target.version, /^[0-9][a-zA-Z0-9._+-]*$/), '必须指定产品版本');
-    const client = manifest.platform === 'gemini' && target.product === 'antigravity-cli' ? 'antigravity' : manifest.platform;
+    if (manifest.platform === 'gemini') requireValue(target.product === 'antigravity-cli' && target.kind === 'cli', 'Gemini 平台仅发布 Antigravity CLI');
+    const client = manifest.platform === 'gemini' ? 'antigravity' : manifest.platform;
     requireValue(matches(target.adapter, id) && target.adapter.startsWith(client + '-' + target.kind + '-'), '适配器必须属于目标客户端和形态');
     if (target.lifecycle !== undefined) {
       const { minimum, maximum, channels, desktop } = target.lifecycle;
-      const openEnded = target.kind === 'cli' && ['claude-code', 'antigravity-cli'].includes(target.product);
-      fields(target.lifecycle, openEnded ? ['minimum', 'channels'] : ['minimum', 'maximum', 'channels'], openEnded ? ['maximum', 'desktop'] : ['desktop']);
+      fields(target.lifecycle, ['minimum', 'channels'], ['maximum', 'desktop']);
       const parts = value => value.split('.').map(BigInt);
       const less = (a, b) => {
         const right = parts(b);
@@ -84,7 +84,7 @@ export function validateManifest(manifest, directory) {
       requireValue([minimum, target.version].every(v => matches(v, version)) &&
         !less(target.version, minimum) && (maximum === undefined || (matches(maximum, version) && !less(maximum, target.version))), '发布版本须位于兼容范围内');
       const allowed = target.kind === 'desktop' ? { windows: ['winget', 'msstore'], macos: ['homebrew'], linux: ['flatpak'] }[target.os]
-        : ['managed', 'npm', ...(target.product === 'claude-code' ? ['native'] : [])];
+        : ['managed', 'npm', ...(['claude-code', 'antigravity-cli'].includes(target.product) ? ['native'] : [])];
       requireValue(Array.isArray(channels) && channels.length && new Set(channels).size === channels.length &&
         channels.every(c => allowed.includes(c)) && (target.kind !== 'desktop' || channels.length === 1), '安装渠道与发布目标不匹配');
       requireValue((target.kind === 'desktop') === (desktop !== undefined), '桌面目标需要应用标识');
@@ -97,13 +97,7 @@ export function validateManifest(manifest, directory) {
           !/[\x00-\x1f]/.test(desktop.publisher), '桌面产品标识无效');
       }
     }
-    fields(target.connection, ['baseUrl', 'protocol'], ['fallbackProtocols']);
-    if (target.connection.fallbackProtocols !== undefined) {
-      const routes = target.connection.fallbackProtocols;
-      requireValue(target.adapter === 'gemini-cli-generative-ai' && Array.isArray(routes) &&
-        routes.every(route => ['openai-responses', 'openai-completions'].includes(route)) &&
-        new Set(routes).size === routes.length, '不支持该目标的备用协议');
-    }
+    fields(target.connection, ['baseUrl', 'protocol']);
     const gateway = httpsUrl(target.connection.baseUrl);
     requireValue(gateway.origin === 'https://token-matrix.com' && !gateway.search, '模型网关必须使用 Token Matrix 固定源');
     requireValue(matches(target.connection.protocol, id), '需要协议标识，由宿主适配器核验支持范围');
@@ -120,10 +114,10 @@ export function validateManifest(manifest, directory) {
 }
 
 export function parseSkill(markdown) {
-  const parts = markdown.replaceAll('\r\n', '\n').split('\n## 发布清单\n');
-  const block = parts.length === 2 && /^```json\n([\s\S]+)\n```$/.exec(parts[1].trim());
+  const parts = markdown.split(/^## 发布清单\r?\n/m);
+  const block = parts.length === 2 && /^```json\r?\n([\s\S]+)\r?\n```$/.exec(parts[1].trim());
   requireValue(block && parts[0].trim(), 'Skill 需要安装说明和一个 JSON 发布清单');
-  return { manifest: JSON.parse(block[1]), instructions: parts[0].trimEnd() };
+  return { manifest: JSON.parse(block[1]), instructions: parts[0] };
 }
 
 export async function readBundles(root = sourceRoot) {
@@ -135,8 +129,12 @@ export async function readBundles(root = sourceRoot) {
     const file = join(folder, 'SKILL.md');
     requireValue((await lstat(file)).isFile(), '只接受普通文件 ' + file);
     const { manifest, instructions } = parseSkill(await readFile(file, 'utf8'));
+    // 旧版 Gemini 源文件同时包含已退役客户端，预览包只签入可选产品。
+    if (directory === 'setup-gemini' && Array.isArray(manifest.targets)) {
+      manifest.targets = manifest.targets.filter(target => target.product !== 'gemini-cli');
+    }
     validateManifest(manifest, directory);
-    const frontmatter = /^---\n([\s\S]+?)\n---\n([\s\S]+)$/.exec(instructions);
+    const frontmatter = /^---\n([\s\S]+?)\n---\n([\s\S]+)$/.exec(instructions.replaceAll('\r\n', '\n'));
     requireValue(frontmatter && frontmatter[1].split('\n').includes('name: ' + directory) &&
       /^description: \S.+$/m.test(frontmatter[1]) && frontmatter[2].trim(), '无效的 Skill 入口 ' + directory);
     const bytes = Buffer.from(JSON.stringify({ manifest, instructions }) + '\n');
@@ -152,8 +150,7 @@ export function createSkillIndex(bundles, { revision, minHostVersion, privateKey
   requireValue(matches(minHostVersion, version), '缺少最低兼容宿主版本');
   if (bundles.some(({ manifest }) => manifest.schemaVersion === 2 || manifest.targets.some(target => target.lifecycle))) {
     const [major, minor, patch] = minHostVersion.split('.').map(BigInt);
-    const usesProtocolRecovery = bundles.some(({manifest}) => manifest.targets.some(target => target.connection.fallbackProtocols?.length));
-    const required = usesProtocolRecovery ? 4n : bundles.some(({manifest}) => manifest.schemaVersion === 2) ? 3n : 2n;
+    const required = bundles.some(({ manifest }) => manifest.schemaVersion === 2) ? 3n : 2n;
     requireValue(major > 0n || minor > 1n || (minor === 1n && patch >= required), '此 Skill 需要宿主 0.1.' + required + ' 或更高版本');
   }
   const key = createPrivateKey(privateKey);

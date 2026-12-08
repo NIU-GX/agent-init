@@ -113,6 +113,12 @@ else {
         json!({"name":"@anthropic-ai/claude-code","bin":"cli.js","version":"3.0.0"}).to_string(),
     )
     .unwrap();
+    assert_eq!(install.upgrade(&client, &log).await, Err("versionTooNew"));
+    assert_eq!(
+        install.inspect().await.installation_error,
+        Some("versionTooNew")
+    );
+    install.target.lifecycle.as_mut().unwrap().maximum = None;
     install.upgrade(&client, &log).await.unwrap();
     assert_eq!(install.inspect().await.verified_installation, Some(true));
     assert_eq!(fs::read(prefix.join("updates")).unwrap(), b"1");

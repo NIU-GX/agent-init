@@ -513,7 +513,7 @@ impl Installation {
             .args([
                 "--input-type=module",
                 "--eval",
-                include_str!("../../../resources/pi/setup/gemini-credential.mjs"),
+                include_str!("../../../../tests/fixtures/gemini-credential.mjs"),
                 "--",
                 entry,
                 action,

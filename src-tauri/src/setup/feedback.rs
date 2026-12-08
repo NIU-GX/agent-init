@@ -63,7 +63,7 @@ pub(super) async fn send(
         "clientModel": models.client_model,
         "categories": categories,
         "description": description.replace(key.as_str(), "[已隐藏]"),
-        "logs": setup.log.report().replace(key.as_str(), "[已隐藏]"),
+        "logs": setup.log.report(&key),
     });
     post_report(setup.client.post(ENDPOINT), &key, &report).await
 }
