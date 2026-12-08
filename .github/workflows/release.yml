@@ -1,0 +1,119 @@
+name: 发布桌面安装包
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 已完成安装验收的版本标签，例如 v0.1.5
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  verify:
+    name: 核对标签和已有验收记录
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.check.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9][0-9A-Za-z.+-]*$ ]]
+          sha=$(git rev-parse --verify "refs/tags/${TAG}^{commit}")
+          version=$(git show "$sha:src-tauri/tauri.conf.json" | jq -er '.version')
+          [[ "$TAG" == "v$version" ]] || { echo "标签必须匹配桌面版本 v$version"; exit 1; }
+          python scripts/check-release-ci.py "$sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  package:
+    needs: verify
+    name: 构建正式包 ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: windows-2022, target: x86_64-pc-windows-msvc, bundle: nsis, ext: exe}
+          - {runner: windows-2022, target: aarch64-pc-windows-msvc, bundle: nsis, ext: exe}
+          - {runner: macos-15, target: aarch64-apple-darwin, bundle: dmg, ext: dmg}
+          - {runner: macos-15, target: x86_64-apple-darwin, bundle: dmg, ext: dmg}
+          - {runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu, bundle: deb, ext: deb}
+          - {runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, bundle: deb, ext: deb}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+          cache: npm
+      - name: 安装 Linux 构建依赖
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libdbus-1-dev libssl-dev pkg-config
+      - run: rustup default stable
+      - run: rustup target add ${{ matrix.target }}
+      - run: npm ci
+      - name: 构建安装包和目标架构的 Pi
+        env:
+          TAURI_ENV_ARCH: ${{ startsWith(matrix.target, 'aarch64-') && 'aarch64' || 'x86_64' }}
+        shell: bash
+        run: npm run tauri -- build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} -- --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ matrix.target }}
+          path: src-tauri/target/${{ matrix.target }}/release/bundle/${{ matrix.bundle }}/*.${{ matrix.ext }}
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  release:
+    name: 发布安装包
+    needs: [verify, package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-*
+          path: installers
+          merge-multiple: true
+      - name: 将完整安装包发布到 GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ needs.verify.outputs.sha }}
+        run: |
+          current=$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)
+          [[ "$current" == "$SHA" ]] || { echo "标签指向的提交已变化"; exit 1; }
+          shopt -s nullglob
+          files=(installers/*)
+          [[ ${#files[@]} -eq 6 ]] || { echo '需要六个独立的安装包'; exit 1; }
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --draft --title "Token Matrix $TAG" --generate-notes
+          fi
+          [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" == true ]] || { echo '此版本已发布'; exit 1; }
+          gh release upload "$TAG" "${files[@]}" --clobber
+          gh release edit "$TAG" --draft=false
