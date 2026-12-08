@@ -44,7 +44,7 @@ npm run tauri build
 
 ### GitHub Actions 打包与发布
 
-提交 PR 或推送到 `main` 时，GitHub Actions 在 Windows 上构建前端并运行 Node、Playwright 和 Rust 测试。同一 PR 的新运行会取消旧运行。手动运行「桌面端 CI/CD」可按平台和客户端排查安装问题，操作见[测试规则](./TESTING.md)。推送版本标签时会构建以下六个正式安装包。
+提交 PR、推送到 `main` 或手动运行「桌面端 CI/CD」时，GitHub Actions 在 Windows 上运行构建、Node、Playwright、Rust 和套件安装夹具测试。同一 PR 的新运行会取消旧运行。远程 Skill 更新前暂停真实安装验收，详见[测试规则](./TESTING.md)。通过发布验收后会构建以下六个正式安装包。
 
 | 系统 | 架构 | 安装包 |
 | --- | --- | --- |
@@ -61,7 +61,7 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-独立的「发布桌面安装包」可由版本标签触发，也可在 Actions 选择 `main` 并输入已有标签手动运行。流程复用同一提交已成功的八项桌面验收，再构建六个正式包并发布 GitHub Release。发布前可用本地网关完成全部验收，无需真实模型额度。
+独立的「发布桌面安装包」可由版本标签触发，也可在 Actions 选择 `main` 并输入已有标签手动运行。发布仍要求标签指向的同一提交具备完整安装验收记录。当前的套件夹具测试仅用于 CI 回归，待远程 Skill 更新并恢复真实安装验收后，新提交才能进入发布流程。
 
 ## OpenSpec 工作流
 

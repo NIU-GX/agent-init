@@ -36,7 +36,7 @@ def main(sha):
             if full_acceptance(jobs):
                 print(f"使用已通过的八项验收 {run['html_url']}")
                 return
-    sys.exit("此提交缺少完整验收。请在桌面端 CI/CD 对该提交选择全部平台和客户端，可使用本地网关。")
+    sys.exit("此提交缺少完整安装验收。桌面端 CI 目前仅运行本地夹具，须等远程 Skill 更新并恢复真实安装验收后才能发布。")
 
 
 if __name__ == "__main__":
