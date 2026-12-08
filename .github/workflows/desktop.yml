@@ -4,7 +4,6 @@ on:
   pull_request:
   push:
     branches: [main]
-    tags: ['v*']
   workflow_dispatch:
     inputs:
       platform:
@@ -44,12 +43,6 @@ jobs:
         with:
           node-version: '22.x'
           cache: npm
-      - name: 核对发布标签与桌面版本
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        shell: bash
-        run: |
-          version=$(node --print "require('./src-tauri/tauri.conf.json').version")
-          [[ "$GITHUB_REF_NAME" == "v$version" ]] || { echo "发布标签必须匹配桌面版本 v$version"; exit 1; }
       - name: 查询测试 Key 可用的线上渠道
         if: github.event_name == 'workflow_dispatch' && inputs.live
         id: channels
@@ -58,7 +51,7 @@ jobs:
           TOKEN_MATRIX_E2E_KEY: ${{ secrets.TOKEN_MATRIX_E2E_KEY }}
         run: node tests/desktop/live-channels.mjs
       - name: 选择本次需要的安装包
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+        if: github.event_name == 'workflow_dispatch'
         id: packages
         shell: python
         env:
@@ -70,46 +63,39 @@ jobs:
           sys.path.insert(0, "tests/desktop")
           from agents import AGENTS, skill_manifest
           targets = [
-              ("windows-2022", "x86_64-pc-windows-msvc", "nsis", "exe", True),
-              ("windows-2022", "aarch64-pc-windows-msvc", "nsis", "exe", False),
-              ("macos-15", "aarch64-apple-darwin", "dmg", "dmg", True),
-              ("macos-15", "x86_64-apple-darwin", "dmg", "dmg", False),
-              ("ubuntu-24.04", "x86_64-unknown-linux-gnu", "deb", "deb", True),
-              ("ubuntu-24.04-arm", "aarch64-unknown-linux-gnu", "deb", "deb", False),
+              ("windows-2022", "x86_64-pc-windows-msvc", "nsis", "exe"),
+              ("macos-15", "aarch64-apple-darwin", "dmg", "dmg"),
+              ("ubuntu-24.04", "x86_64-unknown-linux-gnu", "deb", "deb"),
           ]
-          release = os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF"].startswith("refs/tags/v")
           catalog = json.loads(os.environ["LIVE_CATALOG"])
           skipped = []
           rows = []
           cases = []
           systems = {"windows-2022": ("windows", "x64"), "macos-15": ("macos", "arm64"), "ubuntu-24.04": ("linux", "x64")}
-          for runner, target, bundle, ext, native in targets:
+          for runner, target, bundle, ext in targets:
               base = dict(runner=runner, target=target, bundle=bundle, ext=ext)
-              if native:
-                  system, arch = systems[runner]
-                  if os.environ["PLATFORM"] not in ("all", system):
+              system, arch = systems[runner]
+              if os.environ["PLATFORM"] not in ("all", system):
+                  continue
+              for agent, (tool, family, _) in AGENTS.items():
+                  if os.environ["AGENT"] not in ("all", agent):
                       continue
-                  for agent, (tool, family, _) in AGENTS.items():
-                      if os.environ["AGENT"] not in ("all", agent):
-                          continue
-                      if agent == "codex" and system == "linux":
-                          continue
-                      if catalog is not None and tool.lower() not in catalog.get(family, []):
-                          skipped.append(f"- {system} / {tool} 跳过，模型目录未提供此渠道。")
-                          continue
-                      kind = "desktop" if agent == "codex" else "cli"
-                      skill, product = {"codex": ("codex", "codex-desktop"), "claude": ("claude", "claude-code"),
-                                        "antigravity": ("gemini", "antigravity-cli")}[agent]
-                      manifest = skill_manifest(skill)
-                      if not any((t["os"], t["arch"], t["kind"], t["product"]) == (system, arch, kind, product) for t in manifest["targets"]):
-                          raise SystemExit(f"缺少验收目标：{agent} {system} {arch} {kind}")
-                      host = "windows-2025" if agent == "codex" and system == "windows" else runner
-                      name = {"codex": "Codex Desktop", "claude": "Claude Code CLI"}.get(agent, tool)
-                      cases.append(dict(agent=agent, name=name, runner=host, target=target))
-                  if any(case["target"] == target for case in cases):
-                      rows.append(dict(base, flavor="test"))
-              if release:
-                  rows.append(dict(base, flavor="release"))
+                  if agent == "codex" and system == "linux":
+                      continue
+                  if catalog is not None and tool.lower() not in catalog.get(family, []):
+                      skipped.append(f"- {system} / {tool} 跳过，模型目录未提供此渠道。")
+                      continue
+                  kind = "desktop" if agent == "codex" else "cli"
+                  skill, product = {"codex": ("codex", "codex-desktop"), "claude": ("claude", "claude-code"),
+                                    "antigravity": ("gemini", "antigravity-cli")}[agent]
+                  manifest = skill_manifest(skill)
+                  if not any((t["os"], t["arch"], t["kind"], t["product"]) == (system, arch, kind, product) for t in manifest["targets"]):
+                      raise SystemExit(f"缺少验收目标：{agent} {system} {arch} {kind}")
+                  host = "windows-2025" if agent == "codex" and system == "windows" else runner
+                  name = {"codex": "Codex Desktop", "claude": "Claude Code CLI"}.get(agent, tool)
+                  cases.append(dict(agent=agent, name=name, runner=host, target=target))
+              if any(case["target"] == target for case in cases):
+                  rows.append(base)
           if skipped:
               with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
                   print("### 线上验收跳过的渠道\n", *skipped, sep="\n", file=summary)
@@ -129,7 +115,7 @@ jobs:
 
   package:
     if: needs.verify.outputs.packages != ''
-    name: 打包 ${{ matrix.flavor }} ${{ matrix.target }}
+    name: 打包 test ${{ matrix.target }}
     needs: verify
     strategy:
       fail-fast: false
@@ -153,12 +139,11 @@ jobs:
       - name: 构建安装包和目标架构的 Pi
         env:
           TAURI_ENV_ARCH: ${{ startsWith(matrix.target, 'aarch64-') && 'aarch64' || 'x86_64' }}
-          TEST_FEATURE: ${{ matrix.flavor == 'test' && '--features=desktop-e2e' || '' }}
         shell: bash
-        run: npm run tauri -- build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} $TEST_FEATURE -- --locked
+        run: npm run tauri -- build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} --features=desktop-e2e -- --locked
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.flavor == 'test' && 'test-installer' || 'installer' }}-${{ matrix.target }}
+          name: test-installer-${{ matrix.target }}
           path: src-tauri/target/${{ matrix.target }}/release/bundle/${{ matrix.bundle }}/*.${{ matrix.ext }}
           if-no-files-found: error
           retention-days: 3
@@ -280,33 +265,3 @@ jobs:
           path: desktop-diagnostics/
           if-no-files-found: ignore
           retention-days: 3
-
-  release:
-    name: 发布安装包
-    needs: [package, installed]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    concurrency: release-${{ github.ref }}
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: installer-*
-          path: installers
-          merge-multiple: true
-      - name: 将完整安装包发布到 GitHub Releases
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          shopt -s nullglob
-          files=(installers/*)
-          [[ ${#files[@]} -eq 6 ]] || { echo '需要六个独立的安装包'; exit 1; }
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --verify-tag --draft --title "Token Matrix $TAG" --generate-notes
-          fi
-          [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" == true ]] || { echo '此版本已发布'; exit 1; }
-          gh release upload "$TAG" "${files[@]}" --clobber
-          gh release edit "$TAG" --draft=false
