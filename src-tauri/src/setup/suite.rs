@@ -970,8 +970,7 @@ mod tests {
         assert!(!progress.can_switch_model("probeQuota"));
         assert!(!progress.can_switch_model("terminalEntry"));
         assert!(!progress.can_switch_model("upgradeRequired"));
-        let exe = std::env::current_exe().unwrap();
-        let binary = pi::binary_path(exe.parent().unwrap().parent().unwrap());
+        let binary = pi::binary_path(&Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"));
         let (selected, _workspace, result) = tokio::time::timeout(
             Duration::from_secs(50),
             run_component_skill(

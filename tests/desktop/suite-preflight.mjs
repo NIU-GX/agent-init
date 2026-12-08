@@ -1,0 +1,44 @@
+import { readFile } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
+import { discoverPlatforms } from '../../src-tauri/resources/pi/setup/bootstrap.mjs';
+
+const sources = [
+  ['gpt', 'Codex', 'chatgpt', 'codex'],
+  ['claude', 'Claude Code', 'claude', 'claude'],
+  ['gemini', 'Antigravity CLI', 'gemini', 'gemini'],
+];
+
+export async function verifyPublished(key, requireAll, request = fetch) {
+  if (!key) throw Error('缺少 TOKEN_MATRIX_E2E_KEY');
+  async function get(path) {
+    const response = await request(`https://token-matrix.com/v1/${path}`, {
+      headers: {Authorization:`Bearer ${key}`}, redirect:'error', signal:AbortSignal.timeout(30000),
+    });
+    if (!response.ok) throw Error(`${path} 返回 HTTP ${response.status}`);
+    return response;
+  }
+  const catalog = discoverPlatforms((await (await get('models')).json()).data);
+  const selected = sources.filter(([family, tool]) => catalog.some(group => group.family === family &&
+    group.tools.some(name => name.toLowerCase() === tool.toLowerCase())));
+  if (!selected.length || (requireAll && selected.length !== sources.length)) throw Error('Key 的授权渠道不足');
+  for (const [, , route, folder] of selected) {
+    const raw = await (await get(`setup/${route}`)).text();
+    let published = raw;
+    if (/^["{]/.test(raw.trimStart())) {
+      const value = JSON.parse(raw);
+      published = typeof value === 'string' ? value :
+        value?.object === 'sub2api.setup_skill' && value.platform === route ? value.data : undefined;
+    }
+    const local = await readFile(new URL(`../../skills/setup-${folder}/SKILL.md`, import.meta.url), 'utf8');
+    const normalize = text => text.replaceAll('\r\n','\n').trim();
+    if (typeof published !== 'string' || normalize(local) !== normalize(published)) {
+      throw Error(`${route} 的线上 Skill 与本提交不同`);
+    }
+  }
+  return selected.map(([,,route]) => ({chatgpt:'codex', claude:'claude', gemini:'agy'})[route]);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const agents = await verifyPublished(process.env.TOKEN_MATRIX_E2E_KEY?.trim(), process.env.REQUIRE_ALL === 'true');
+  console.log(agents.join(','));
+}

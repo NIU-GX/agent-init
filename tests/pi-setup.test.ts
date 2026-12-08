@@ -1,7 +1,26 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
+import { verifyPublished } from "./desktop/suite-preflight.mjs";
 import { execute, shell } from "../src-tauri/resources/pi/setup/setup-runtime.mjs";
 import { catalogError, discoverPlatforms, rankModels } from "../src-tauri/resources/pi/setup/bootstrap.mjs";
+
+test("线上预检只读取授权渠道并拒绝旧 Skill、缺失权限和错误 Key", async () => {
+  const local = readFileSync(new URL('../skills/setup-codex/SKILL.md', import.meta.url), 'utf8');
+  let markdown = local;
+  const mock = async (url, options) => {
+    assert.equal(options.redirect, 'error');
+    if (options.headers.Authorization !== 'Bearer fixture') return new Response(null, {status:401});
+    if (url.endsWith('/models')) return Response.json({data:[{id:'gpt-9',family:'gpt',tools:['Codex']}]});
+    assert.equal(url, 'https://token-matrix.com/v1/setup/chatgpt');
+    return Response.json({object:'sub2api.setup_skill', platform:'chatgpt', data:markdown});
+  };
+  assert.deepEqual(await verifyPublished('fixture', false, mock), ['codex']);
+  await assert.rejects(verifyPublished('fixture', true, mock), /授权渠道不足/);
+  await assert.rejects(verifyPublished('invalid', false, mock), /401/);
+  markdown = '旧版安装说明';
+  await assert.rejects(verifyPublished('fixture', false, mock), /线上 Skill 与本提交不同/);
+});
 
 test("Pi honors a configured catalog ID or runtime model", () => {
   const rows = [

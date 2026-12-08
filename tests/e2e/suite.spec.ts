@@ -1,6 +1,7 @@
 import { test, expect } from "@playwright/test";
+import { readFileSync } from "node:fs";
 
-test("先完成全部安装，再按 Agent 单独选择 CC Switch 导入", async ({page}) => {
+test.beforeEach(async ({page}) => {
   await page.addInitScript(() => {
     const fixture = window as unknown as {isTauri:boolean; __TAURI_INTERNALS__:unknown; launched:string[]; imports:string[]};
     fixture.isTauri = true;
@@ -11,6 +12,9 @@ test("先完成全部安装，再按 Agent 单独选择 CC Switch 导入", async
     const rows = ids.map((id,i) => ({id, name:names[i],status:"pending",message:"等待安装"}));
     const state = {rows,events:[] as string[],revision:1,startedAt:0,running:false};
     fixture.__TAURI_INTERNALS__ = {async invoke(command:string, {action}:{action:{type:string;key?:string;component?:string}}) {
+      if (command === 'plugin:event|emit') {
+        Object.assign(window, {ciResult:(arguments[1] as {payload:unknown}).payload});
+      }
       if (command !== "setup_execute") return null;
       switch(action.type) {
         case "connect": return action.key ? {suite:state, platforms:[]} : null;
@@ -44,6 +48,17 @@ test("先完成全部安装，再按 Agent 单独选择 CC Switch 导入", async
       }
     }};
   });
+});
+
+test("线上验收驱动按当前 Key 的计划逐项导入、验证并打开 Orca", async ({page}) => {
+  await page.goto('/');
+  const driver = readFileSync('tests/desktop/suite-drive.js', 'utf8');
+  await page.evaluate(`(${driver})({key:'fixture-only'})`);
+  expect(await page.evaluate(() => Reflect.get(window, 'ciResult'))).toEqual({ready:true, agents:['codex','agy']});
+  expect(await page.evaluate(() => Reflect.get(window, 'launched'))).toEqual(['orca']);
+});
+
+test("先完成全部安装，再按 Agent 单独选择 CC Switch 导入", async ({page}) => {
   await page.goto("/");
   await page.getByLabel("API Key",{exact:true}).fill("fixture-key");
   await page.getByRole("button",{name:/连接并查看平台/}).click();
