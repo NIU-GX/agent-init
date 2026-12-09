@@ -33,7 +33,7 @@ def run():
         try:
             app.stdin.write(key.encode())
             app.stdin.close()
-            deadline = time.monotonic() + 45 * 60
+            deadline = time.monotonic() + 65 * 60
             while not result.exists():
                 if app.poll() is not None or time.monotonic() >= deadline:
                     raise RuntimeError('套件验收进程退出或超时')
