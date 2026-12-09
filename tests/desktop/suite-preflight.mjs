@@ -1,11 +1,12 @@
 import { readFile } from 'node:fs/promises';
+import { validateDesktopComponents } from '../../scripts/package-skills.mjs';
 import { pathToFileURL } from 'node:url';
 import { discoverPlatforms } from '../../src-tauri/resources/pi/setup/bootstrap.mjs';
 
 const sources = [
-  ['gpt', 'Codex', 'chatgpt', 'codex'],
-  ['claude', 'Claude Code', 'claude', 'claude'],
-  ['gemini', 'Antigravity CLI', 'gemini', 'gemini'],
+  ['gpt', 'Codex', 'codex'],
+  ['claude', 'Claude Code', 'claude'],
+  ['gemini', 'Antigravity CLI', 'agy'],
 ];
 
 // 服务端可以把发布清单里的制品换成自己的版本和下载源；说明文字和其余字段必须与本提交一致。
@@ -22,7 +23,10 @@ export function comparable(markdown) {
   if (!match) return text;
   let manifest;
   try { manifest = JSON.parse(match[2]); } catch { return text; }
-  manifest.targets = manifest.targets?.map(serverOwned);
+  validateDesktopComponents(manifest.components);
+  for (const component of Object.values(manifest.components ?? {})) {
+    if (Array.isArray(component?.targets)) component.targets = component.targets.map(serverOwned);
+  }
   return JSON.stringify([match[1], manifest, match[3]]);
 }
 
@@ -39,20 +43,21 @@ export async function verifyPublished(key, requireAll, request = fetch) {
   const selected = sources.filter(([family, tool]) => catalog.some(group => group.family === family &&
     group.tools.some(name => name.toLowerCase() === tool.toLowerCase())));
   if (!selected.length || (requireAll && selected.length !== sources.length)) throw Error('Key 的授权渠道不足');
-  for (const [, , route, folder] of selected) {
-    const raw = await (await get(`setup/${route}`)).text();
+  // 普通验收由实际安装的应用获取 Skill、选择回退并完成安装。
+  if (requireAll) {
+    const suite = await get('setup/suite');
+    const raw = await suite.text();
     let published = raw;
-    if (/^["{]/.test(raw.trimStart())) {
+    if (raw.trimStart().startsWith('{')) {
       const value = JSON.parse(raw);
-      published = typeof value === 'string' ? value :
-        value?.object === 'sub2api.setup_skill' && value.platform === route ? value.data : undefined;
+      published = value?.object === 'sub2api.setup_skill' && value.platform === 'suite' ? value.data : undefined;
     }
-    const local = await readFile(new URL(`../../skills/setup-${folder}/SKILL.md`, import.meta.url), 'utf8');
+    const local = await readFile(new URL('../../skills/setup-suite/SKILL.md', import.meta.url), 'utf8');
     if (typeof published !== 'string' || comparable(local) !== comparable(published)) {
-      throw Error(`${route} 的线上 Skill 与本提交不同`);
+      throw Error('线上 Skill 与本提交不同');
     }
   }
-  return selected.map(([,,route]) => ({chatgpt:'codex', claude:'claude', gemini:'agy'})[route]);
+  return selected.map(([,,id]) => id);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

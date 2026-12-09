@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -73,9 +73,18 @@ function valid(report) {
 // 接收端只监听反向代理后的回环地址，支持人员通过服务器目录读取报告。
 export function feedbackServer(directory, authenticate = verifyKey) {
   return createServer({ requestTimeout: 30_000 }, async (req, res) => {
-    if (req.url !== "/v1/feedback" || req.method !== "POST") return reply(res, 404);
+    const suite = req.url === "/v1/setup/suite" && req.method === "GET";
+    if (!suite && (req.url !== "/v1/feedback" || req.method !== "POST")) return reply(res, 404);
     const auth = req.headers.authorization;
     if (!auth || !/^Bearer [!-~]{1,4096}$/.test(auth)) return reply(res, 401);
+    if (suite) {
+      try {
+        const status = await authenticate(auth);
+        if (status !== 200) return reply(res, status);
+        const data = await readFile(new URL('../skills/setup-suite/SKILL.md', import.meta.url), 'utf8');
+        return reply(res, 200, {object: 'sub2api.setup_skill', platform: 'suite', data});
+      } catch { return reply(res, 503); }
+    }
     if (req.headers["content-type"]?.split(";")[0] !== "application/json") return reply(res, 415);
     if (Number(req.headers["content-length"]) > maxBytes) return reply(res, 413);
     try {

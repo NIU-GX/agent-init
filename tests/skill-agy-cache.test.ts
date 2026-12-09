@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 
-const skill = await readFile(new URL("../skills/setup-gemini/SKILL.md", import.meta.url), "utf8");
+const skill = await readFile(new URL("../skills/setup-suite/SKILL.md", import.meta.url), "utf8");
 
 test("agy 安装优先复用摘要缓存并清理失败下载", () => {
   assert.match(skill, /root\/artifacts\/<artifact\.sha256>/);

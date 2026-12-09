@@ -6,27 +6,47 @@ import { execute, shell } from "../src-tauri/resources/pi/setup/setup-runtime.mj
 import { catalogError, discoverPlatforms, rankModels } from "../src-tauri/resources/pi/setup/bootstrap.mjs";
 
 test("线上预检只读取授权渠道并拒绝旧 Skill、缺失权限和错误 Key", async () => {
-  const local = readFileSync(new URL('../skills/setup-codex/SKILL.md', import.meta.url), 'utf8');
+  const local = readFileSync(new URL('../skills/setup-suite/SKILL.md', import.meta.url), 'utf8');
   let markdown = local;
   const mock = async (url, options) => {
     assert.equal(options.redirect, 'error');
     if (options.headers.Authorization !== 'Bearer fixture') return new Response(null, {status:401});
     if (url.endsWith('/models')) return Response.json({data:[{id:'gpt-9',family:'gpt',tools:['Codex']}]});
-    assert.equal(url, 'https://token-matrix.com/v1/setup/chatgpt');
-    return Response.json({object:'sub2api.setup_skill', platform:'chatgpt', data:markdown});
+    assert.equal(url, 'https://token-matrix.com/v1/setup/suite');
+    return Response.json({object:'sub2api.setup_skill', platform:'suite', data:markdown});
   };
   assert.deepEqual(await verifyPublished('fixture', false, mock), ['codex']);
+  const missing = (url, options) => url.endsWith('/setup/suite')
+    ? Promise.resolve(new Response(null, {status:404})) : mock(url, options);
+  assert.deepEqual(await verifyPublished('fixture', false, missing), ['codex']);
   await assert.rejects(verifyPublished('fixture', true, mock), /授权渠道不足/);
   await assert.rejects(verifyPublished('invalid', false, mock), /401/);
   markdown = '旧版安装说明';
-  await assert.rejects(verifyPublished('fixture', false, mock), /线上 Skill 与本提交不同/);
+  const all = (url, options) => url.endsWith('/models') ? Promise.resolve(Response.json({data:[
+    {id:'gpt-9',family:'gpt',tools:['Codex']}, {id:'claude-9',family:'claude',tools:['Claude Code']},
+    {id:'gemini-9',family:'gemini',tools:['Antigravity CLI']},
+  ]})) : mock(url, options);
+  assert.deepEqual(await verifyPublished('fixture', false, mock), ['codex']);
+  await assert.rejects(verifyPublished('fixture', true, all), /线上 Skill 与本提交不同/);
+  markdown = local.replace('"ccswitch": {', '"legacy-ccswitch": {');
+  await assert.rejects(verifyPublished('fixture', true, all), /ccswitch 需要六个安装目标/);
 });
 
 test("线上预检允许服务端替换制品版本和下载源，其余内容必须一致", () => {
-  const local = readFileSync(new URL('../skills/setup-claude/SKILL.md', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+  const local = readFileSync(new URL('../skills/setup-suite/SKILL.md', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
   const [, head, json, tail] = /^(.*```json\n)(.*?)(\n```.*)$/s.exec(local);
   const manifest = JSON.parse(json);
-  const target = manifest.targets[0];
+  for (const id of ['ccswitch', 'orca']) {
+    const desktop = manifest.components[id].targets[0];
+    desktop.artifact.urls.unshift('https://example.com/mirror');
+    assert.equal(comparable(head + JSON.stringify(manifest) + tail), comparable(local));
+    const broken = structuredClone(manifest);
+    broken.components[id].targets[0].artifact.sha256 = '';
+    assert.throws(() => comparable(head + JSON.stringify(broken) + tail), /SHA-256/);
+    broken.components[id].targets.pop();
+    assert.throws(() => comparable(head + JSON.stringify(broken) + tail), /六个安装目标/);
+  }
+  const target = manifest.components.claude.targets[0];
   target.version = '0.0.1';
   target.lifecycle.minimum = '0.0.1';
   target.artifact.urls = ['https://example.com/claude'];
