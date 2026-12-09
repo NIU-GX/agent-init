@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { verifyPublished } from "./desktop/suite-preflight.mjs";
+import { comparable, verifyPublished } from "./desktop/suite-preflight.mjs";
 import { execute, shell } from "../src-tauri/resources/pi/setup/setup-runtime.mjs";
 import { catalogError, discoverPlatforms, rankModels } from "../src-tauri/resources/pi/setup/bootstrap.mjs";
 
@@ -20,6 +20,22 @@ test("线上预检只读取授权渠道并拒绝旧 Skill、缺失权限和错�
   await assert.rejects(verifyPublished('invalid', false, mock), /401/);
   markdown = '旧版安装说明';
   await assert.rejects(verifyPublished('fixture', false, mock), /线上 Skill 与本提交不同/);
+});
+
+test("线上预检允许服务端替换制品版本和下载源，其余内容必须一致", () => {
+  const local = readFileSync(new URL('../skills/setup-claude/SKILL.md', import.meta.url), 'utf8');
+  const [, head, json, tail] = /^(.*```json\n)(.*?)(\n```.*)$/s.exec(local);
+  const manifest = JSON.parse(json);
+  const target = manifest.targets[0];
+  target.version = '0.0.1';
+  target.lifecycle.minimum = '0.0.1';
+  target.artifact.urls = ['https://example.com/claude'];
+  target.artifact.sha256 = '0'.repeat(64);
+  const published = head + JSON.stringify(manifest, null, 2) + tail;
+  assert.equal(comparable(published), comparable(local));
+  assert.notEqual(comparable(published.replace('按下方发布清单', '按发布清单')), comparable(local));
+  target.adapter = 'other';
+  assert.notEqual(comparable(head + JSON.stringify(manifest, null, 2) + tail), comparable(local));
 });
 
 test("Pi honors a configured catalog ID or runtime model", () => {
