@@ -1,6 +1,23 @@
 name: 桌面端 CI/CD
 
 on:
+  workflow_call:
+    inputs:
+      revision:
+        required: true
+        type: string
+      live:
+        required: true
+        type: boolean
+      platform:
+        required: true
+        type: string
+      require_all:
+        required: true
+        type: boolean
+    secrets:
+      TOKEN_MATRIX_E2E_KEY:
+        required: true
   pull_request:
   push:
     branches: [main]
@@ -35,6 +52,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision || github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: '22.x'
@@ -52,7 +71,7 @@ jobs:
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib setup::suite::tests::bundled_pi_reports_component_activity_and_receipt -- --ignored --exact
 
   installed:
-    if: github.event_name == 'workflow_dispatch' && inputs.live
+    if: inputs.live
     needs: verify
     name: 线上套件 / ${{ inputs.require_all && '完整' || '授权' }} / ${{ matrix.os }}
     strategy:
@@ -65,6 +84,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:

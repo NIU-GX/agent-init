@@ -44,7 +44,7 @@ npm run tauri build
 
 ### GitHub Actions 打包与发布
 
-提交 PR、推送到 `main` 或手动运行「桌面端 CI/CD」时，GitHub Actions 在 Windows 上运行构建、Node、Playwright、Rust 和套件安装夹具测试。同一 PR 的新运行会取消旧运行。远程 Skill 更新前暂停真实安装验收，详见[测试规则](./TESTING.md)。通过发布验收后会构建以下六个正式安装包。
+提交 PR、推送到 `main` 或手动运行「桌面端 CI/CD」时，GitHub Actions 在 Windows 上运行构建、Node、Playwright、Rust 和套件安装夹具测试。同一 PR 的新运行会取消旧运行。发布流程构建以下六个正式安装包。
 
 | 系统 | 架构 | 安装包 |
 | --- | --- | --- |
@@ -61,7 +61,7 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-独立的「发布桌面安装包」可由版本标签触发，也可在 Actions 选择 `main` 并输入已有标签手动运行。远程 Agent Skill 更新后，在「桌面端 CI/CD」勾选线上验收即可使用 `TOKEN_MATRIX_E2E_KEY` 验证授权组件。发布需要同一提交在全部三个平台通过完整套件验收，具体参数见[测试规则](./TESTING.md)。需要先拿到安装包内测时，可在 Actions 手动运行「内测安装包」，六个平台的包保存在该次运行的产物中（保留 14 天），不打标签也不发布。
+「发布桌面安装包」默认直接构建并发布。手动运行时输入已有标签，勾选 `verify_live` 可在构建前对标签提交执行完整线上验收。推送标签自动发布时用仓库 Actions 变量 `RELEASE_VERIFY_LIVE` 控制，详见[测试规则](./TESTING.md)。需要内测时可手动运行「内测安装包」，在该次运行的产物中下载安装包（保留 14 天）。
 
 ## OpenSpec 工作流
 
