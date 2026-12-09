@@ -26,7 +26,11 @@ pub(in crate::setup) async fn load_suite(
     match read_suite(log, endpoint, request, key).await {
         Ok(doc) => Ok(("remote", doc)),
         Err(code @ ("network" | "missingSkill" | "rateLimited" | "invalidSkill" | "protocol")) => {
-            log.write("WARN", "skill.source", format_args!("{endpoint} 读取失败（{code}），使用随包 Skill"));
+            log.write(
+                "WARN",
+                "skill.source",
+                format_args!("{endpoint} 读取失败（{code}），使用随包 Skill"),
+            );
             Ok(("local", LOCAL_SUITE.to_owned()))
         }
         Err(code) => Err(code),
@@ -77,6 +81,64 @@ fn decode_suite(bytes: &[u8]) -> Result<String> {
         .ok_or("invalidSkill")?;
     if !front.lines().any(|line| line == "name: setup-suite") {
         return Err("invalidSkill");
+    }
+    let manifest = normalized
+        .rsplit_once("\n## 发布清单\n")
+        .and_then(|(_, block)| block.trim().strip_prefix("```json\n"))
+        .and_then(|json| json.strip_suffix("```"))
+        .ok_or("invalidSkill")?;
+    let manifest: Value = serde_json::from_str(manifest).map_err(|_| "invalidSkill")?;
+    for id in ["ccswitch", "orca"] {
+        let targets = manifest["components"][id]["targets"]
+            .as_array()
+            .ok_or("invalidSkill")?;
+        let mut seen = std::collections::HashSet::new();
+        for target in targets {
+            let os = target["os"].as_str();
+            let arch = target["arch"].as_str();
+            let format = match os {
+                Some("windows") if id == "ccswitch" => "msi",
+                Some("windows") => "exe",
+                Some("macos") => "dmg",
+                Some("linux") => "AppImage",
+                _ => return Err("invalidSkill"),
+            };
+            let artifact = &target["artifact"];
+            let parse_version = |v: &Value| {
+                v.as_str()
+                    .and_then(|s| semver::Version::parse(s).ok())
+                    .ok_or("invalidSkill")
+            };
+            if !matches!(arch, Some("x64" | "arm64"))
+                || !seen.insert((os, arch))
+                || target["format"] != format
+                || parse_version(&target["version"])?
+                    < parse_version(&target["lifecycle"]["minimum"])?
+                || !artifact["sha256"].as_str().is_some_and(|s| {
+                    s.len() == 64
+                        && s.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+                || !artifact["urls"].as_array().is_some_and(|urls| {
+                    !urls.is_empty()
+                        && urls.iter().all(|v| {
+                            v.as_str()
+                                .and_then(|s| reqwest::Url::parse(s).ok())
+                                .is_some_and(|url| {
+                                    url.scheme() == "https"
+                                        && url.username().is_empty()
+                                        && url.password().is_none()
+                                        && url.fragment().is_none()
+                                })
+                        })
+                })
+            {
+                return Err("invalidSkill");
+            }
+        }
+        if seen.len() != 6 {
+            return Err("invalidSkill");
+        }
     }
     Ok(markdown)
 }
@@ -441,14 +503,27 @@ mod tests {
         let addr = server.local_addr().unwrap();
         let url = format!("http://{addr}/v1/setup/suite");
         for (status, body, expected) in [
-            ("200 OK", "---\nname: setup-suite\n---\nremote", Ok(("remote", "---\nname: setup-suite\n---\nremote"))),
+            ("200 OK", LOCAL_SUITE, Ok(("remote", LOCAL_SUITE))),
+            (
+                "200 OK",
+                "---\nname: setup-suite\n---\n\n## 发布清单\n```json\n{\"components\":{\"ccswitch\":{\"targets\":[]}}}\n```",
+                Ok(("local", LOCAL_SUITE)),
+            ),
             ("200 OK", "private-error", Ok(("local", LOCAL_SUITE))),
             ("401 Unauthorized", "private-error", Err("invalidKey")),
             ("403 Forbidden", "private-error", Err("skillPermission")),
             ("404 Not Found", "private-error", Ok(("local", LOCAL_SUITE))),
             ("410 Gone", "private-error", Err("withdrawnSkill")),
-            ("429 Too Many Requests", "private-error", Ok(("local", LOCAL_SUITE))),
-            ("503 Service Unavailable", "private-error", Ok(("local", LOCAL_SUITE))),
+            (
+                "429 Too Many Requests",
+                "private-error",
+                Ok(("local", LOCAL_SUITE)),
+            ),
+            (
+                "503 Service Unavailable",
+                "private-error",
+                Ok(("local", LOCAL_SUITE)),
+            ),
             ("302 Found", "private-error", Ok(("local", LOCAL_SUITE))),
         ] {
             let request = load_suite(&log, "Skill 测试服务", client.get(&url), "fixture-key");
@@ -474,7 +549,13 @@ mod tests {
                 socket.write_all(response.as_bytes()).await.unwrap();
             };
             let (result, ()) = tokio::join!(request, receive);
-            assert_eq!(result.as_ref().map(|(source, doc)| (*source, doc.as_str())).map_err(|code| *code), expected);
+            assert_eq!(
+                result
+                    .as_ref()
+                    .map(|(source, doc)| (*source, doc.as_str()))
+                    .map_err(|code| *code),
+                expected
+            );
         }
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), server.accept())

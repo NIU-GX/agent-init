@@ -11,13 +11,11 @@ PR、推送到 `main` 和手动运行「桌面端 CI/CD」会在 Windows 上运�
 
 独立运行桌面端 CI 时，手动勾选 `live` 才会启动线上验收。远程 Skill 更新前保持默认关闭。准备好后，将测试 Key 存为仓库 Actions Secret `TOKEN_MATRIX_E2E_KEY`，在「桌面端 CI/CD」选择分支、平台并勾选线上验收。也可运行 `gh workflow run desktop.yml --ref <分支> -f live=true -f platform=windows`。可选平台为 `windows`、`macos`、`linux` 和 `all`。普通 PR、push 和默认手动任务只使用夹具。
 
-线上任务在全新的托管运行机上安装含 WebView 驱动的应用，使用真实目录和模型，安装 CC Switch、Orca 及 Key 匹配的 Agent，逐项确认供应商导入，核对助手的真实 CLI 探针回执和 Orca 窗口。至少需要一个匹配的 Agent 和可执行安装 Skill 的模型权限。预检按 `/v1/setup/suite` 核对已发布正文与本次提交一致；桌面应用也通过此接口取得本轮统一安装说明。 服务端可以替换组件制品的版本、最低版本、下载地址和摘要，其余内容须相同。
+线上任务在全新的托管运行机上安装含 WebView 驱动的应用，使用真实目录和模型，安装 CC Switch、Orca 及 Key 匹配的 Agent，逐项确认供应商导入，核对助手的真实 CLI 探针回执和 Orca 窗口。至少需要一个匹配的 Agent 和可执行安装 Skill 的模型权限。普通授权验收仅预检模型权限，由已安装应用获取 Skill；远程桌面清单不兼容时使用随包 Skill。只有完整验收的预检按 `/v1/setup/suite` 核对已发布正文与本次提交一致；桌面应用也通过此接口取得本轮统一安装说明。 服务端可以替换组件制品的版本、最低版本、下载地址和摘要，其余内容须相同。
 
 ## 标签发布
 
-小改动推送版本标签即可构建并发布六个正式包。核心流程变更时，在推送标签前将仓库 Actions 变量 `RELEASE_VERIFY_LIVE` 设为 `true`，该次自动发布会先对标签提交执行三平台、三个 Agent 的完整验收。后续标签推送也会沿用该设置，直到改为 `false` 或删除变量。
-
-手动运行「发布桌面安装包」时输入已有标签，并用 `verify_live` 单独选择本次是否完整验收，默认关闭。开启时使用仓库 Secret `TOKEN_MATRIX_E2E_KEY`，全部通过后开始构建正式包。
+推送版本标签只准备发布，不会自动发布。在「桌面端 CI/CD」点击 Run workflow，填写已有标签 `release_tag`。小改动保持 `live` 不勾选，直接构建并发布六个正式包；核心流程改动勾选同一个 `live`，先用 `TOKEN_MATRIX_E2E_KEY` 验证标签提交，三平台、三个 Agent 全部通过后才发布。标签留空只测试，不发布。
 
 ## 按改动选择测试
 

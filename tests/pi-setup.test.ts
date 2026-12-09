@@ -22,7 +22,14 @@ test("线上预检只读取授权渠道并拒绝旧 Skill、缺失权限和错�
   await assert.rejects(verifyPublished('fixture', true, mock), /授权渠道不足/);
   await assert.rejects(verifyPublished('invalid', false, mock), /401/);
   markdown = '旧版安装说明';
-  await assert.rejects(verifyPublished('fixture', false, mock), /线上 Skill 与本提交不同/);
+  const all = (url, options) => url.endsWith('/models') ? Promise.resolve(Response.json({data:[
+    {id:'gpt-9',family:'gpt',tools:['Codex']}, {id:'claude-9',family:'claude',tools:['Claude Code']},
+    {id:'gemini-9',family:'gemini',tools:['Antigravity CLI']},
+  ]})) : mock(url, options);
+  assert.deepEqual(await verifyPublished('fixture', false, mock), ['codex']);
+  await assert.rejects(verifyPublished('fixture', true, all), /线上 Skill 与本提交不同/);
+  markdown = local.replace('"ccswitch": {', '"legacy-ccswitch": {');
+  await assert.rejects(verifyPublished('fixture', true, all), /ccswitch 需要六个安装目标/);
 });
 
 test("线上预检允许服务端替换制品版本和下载源，其余内容必须一致", () => {

@@ -36,7 +36,6 @@ export async function verifyPublished(key, requireAll, request = fetch) {
     const response = await request(`https://token-matrix.com/v1/${path}`, {
       headers: {Authorization:`Bearer ${key}`}, redirect:'error', signal:AbortSignal.timeout(30000),
     });
-    if (path === 'setup/suite' && response.status === 404 && !requireAll) return null;
     if (!response.ok) throw Error(`${path} 返回 HTTP ${response.status}`);
     return response;
   }
@@ -44,11 +43,9 @@ export async function verifyPublished(key, requireAll, request = fetch) {
   const selected = sources.filter(([family, tool]) => catalog.some(group => group.family === family &&
     group.tools.some(name => name.toLowerCase() === tool.toLowerCase())));
   if (!selected.length || (requireAll && selected.length !== sources.length)) throw Error('Key 的授权渠道不足');
+  // 普通验收由实际安装的应用获取 Skill、选择回退并完成安装。
+  if (requireAll) {
     const suite = await get('setup/suite');
-    if (!suite) {
-      console.error('线上 Skill 返回 404，继续通过已安装的应用验证随包 Skill 回退');
-      return selected.map(([,,id]) => id);
-    }
     const raw = await suite.text();
     let published = raw;
     if (raw.trimStart().startsWith('{')) {
@@ -59,6 +56,7 @@ export async function verifyPublished(key, requireAll, request = fetch) {
     if (typeof published !== 'string' || comparable(local) !== comparable(published)) {
       throw Error('线上 Skill 与本提交不同');
     }
+  }
   return selected.map(([,,id]) => id);
 }
 
