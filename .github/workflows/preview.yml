@@ -1,0 +1,51 @@
+name: 内测安装包
+
+# 手动构建六个平台的正式安装包，只保存为本次运行的产物，不打标签、不发布 Release。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: 构建内测包 ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: windows-2022, target: x86_64-pc-windows-msvc, bundle: nsis, ext: exe}
+          - {runner: windows-2022, target: aarch64-pc-windows-msvc, bundle: nsis, ext: exe}
+          - {runner: macos-15, target: aarch64-apple-darwin, bundle: dmg, ext: dmg}
+          - {runner: macos-15, target: x86_64-apple-darwin, bundle: dmg, ext: dmg}
+          - {runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu, bundle: deb, ext: deb}
+          - {runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, bundle: deb, ext: deb}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+          cache: npm
+      - name: 安装 Linux 构建依赖
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libdbus-1-dev libssl-dev pkg-config
+      - run: rustup default stable
+      - run: rustup target add ${{ matrix.target }}
+      - run: npm ci
+      - name: 构建安装包和目标架构的 Pi
+        env:
+          TAURI_ENV_ARCH: ${{ startsWith(matrix.target, 'aarch64-') && 'aarch64' || 'x86_64' }}
+        shell: bash
+        run: npm run tauri -- build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} -- --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview-${{ matrix.target }}
+          path: src-tauri/target/${{ matrix.target }}/release/bundle/${{ matrix.bundle }}/*.${{ matrix.ext }}
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
