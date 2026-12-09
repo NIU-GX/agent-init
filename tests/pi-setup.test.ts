@@ -23,7 +23,7 @@ test("线上预检只读取授权渠道并拒绝旧 Skill、缺失权限和错�
 });
 
 test("线上预检允许服务端替换制品版本和下载源，其余内容必须一致", () => {
-  const local = readFileSync(new URL('../skills/setup-claude/SKILL.md', import.meta.url), 'utf8');
+  const local = readFileSync(new URL('../skills/setup-claude/SKILL.md', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
   const [, head, json, tail] = /^(.*```json\n)(.*?)(\n```.*)$/s.exec(local);
   const manifest = JSON.parse(json);
   const target = manifest.targets[0];
