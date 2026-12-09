@@ -58,7 +58,7 @@ if (operation === 'configure') {
     if (scenario === 'suite') {
       switch (++step) {
         case 1: return call('read', {path: 'active-skill/SKILL.md'});
-        case 2: assert.ok(last.includes('setup-orca')); return call('read', {path: 'setup-context.json'});
+        case 2: assert.ok(last.includes('name: setup-suite')); return call('read', {path: 'setup-context.json'});
         case 3: context=JSON.parse(last); assert.equal(context.operation, 'installComponent');
           return call('run_command', {purpose:'checkVersion', program:process.execPath, args:['--version']});
         case 4: assert.equal(JSON.parse(last).code, 0);

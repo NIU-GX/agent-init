@@ -6,6 +6,8 @@
 
 ## 启动与接入
 
+同一服务提供 `GET /v1/setup/suite`。部署时保留仓库相对路径 `skills/setup-suite/SKILL.md`，将该精确路由连同 Authorization 请求头转发至本进程。接口沿用模型目录的 Key 鉴权，响应契约见[套件 Skill](../skills/README.md)。
+
 服务需要 Node.js 22.20 或以上版本，无 npm 依赖。为服务账号准备私有持久化目录，放在网站静态目录之外。在 Linux 上可用以下命令启动，由现有进程管理器保持运行。
 
 ```sh

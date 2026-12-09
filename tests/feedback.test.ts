@@ -6,6 +6,23 @@ import { once } from "node:events";
 import { test } from "node:test";
 import { feedbackServer, verifyKey } from "../server/feedback.mjs";
 
+test("统一 Skill 接口校验 Key，并提供与发布文件相同的正文", async () => {
+  const server = feedbackServer(tmpdir(), async auth => auth === 'Bearer fixture' ? 200 : 403);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const url = origin + '/v1/setup/suite';
+    assert.equal((await fetch(url)).status, 401);
+    assert.equal((await fetch(url, {headers:{Authorization:'Bearer wrong'}})).status, 403);
+    const response = await fetch(url, {headers:{Authorization:'Bearer fixture'}});
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), {object:'sub2api.setup_skill',platform:'suite',
+      data:await readFile(new URL('../skills/setup-suite/SKILL.md', import.meta.url), 'utf8')});
+    assert.equal((await fetch(origin + '/v1/setup/chatgpt')).status, 404);
+  } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
+});
+
 test("接收端使用同域模型列表鉴权，拒绝重定向及异常成功页", async () => {
   for (const [status, body, result] of [[200, '{"data":[]}', 200], [200, "<html/>", 503], [403, "", 403], [302, "", 503]] as const) {
     const verified = await verifyKey("Bearer fixture", async (url: string, init: RequestInit) => {

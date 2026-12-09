@@ -2,27 +2,46 @@ use super::{Bundle, CLIENTS, Client, ResolvedSkill, host_target, matches_client}
 use crate::setup::models::ModelFamily;
 use crate::setup::{Diagnostics, Result, http};
 use serde_json::Value;
+#[cfg(test)]
 use std::ops::Range;
 
 /// 路径是发布者的固定接口，family 或工具名称均不能覆盖请求地址。
 pub(in crate::setup) fn endpoint(family: &str) -> Option<&'static str> {
     match family {
-        "gpt" => Some("https://token-matrix.com/v1/setup/chatgpt"),
-        "claude" => Some("https://token-matrix.com/v1/setup/claude"),
-        "gemini" => Some("https://token-matrix.com/v1/setup/gemini"),
+        "gpt" | "claude" | "gemini" => Some(SUITE_ENDPOINT),
         _ => None,
     }
 }
 
-pub(in crate::setup) async fn read_skill(
+pub(in crate::setup) const SUITE_ENDPOINT: &str = "https://token-matrix.com/v1/setup/suite";
+pub(in crate::setup) const LOCAL_SUITE: &str =
+    include_str!("../../../../skills/setup-suite/SKILL.md");
+
+pub(in crate::setup) async fn load_suite(
     log: &Diagnostics,
     endpoint: &'static str,
     request: reqwest::RequestBuilder,
     key: &str,
-) -> Result<Bundle> {
+) -> Result<(&'static str, String)> {
+    match read_suite(log, endpoint, request, key).await {
+        Ok(doc) => Ok(("remote", doc)),
+        Err(code @ ("network" | "missingSkill" | "rateLimited" | "invalidSkill" | "protocol")) => {
+            log.write("WARN", "skill.source", format_args!("{endpoint} 读取失败（{code}），使用随包 Skill"));
+            Ok(("local", LOCAL_SUITE.to_owned()))
+        }
+        Err(code) => Err(code),
+    }
+}
+
+async fn read_suite(
+    log: &Diagnostics,
+    endpoint: &'static str,
+    request: reqwest::RequestBuilder,
+    key: &str,
+) -> Result<String> {
     let (status, bytes) = http::get(log, "skill.http", endpoint, request.bearer_auth(key)).await?;
     match status.as_u16() {
-        200 => decode_response(endpoint, &bytes).inspect_err(|code| {
+        200 => decode_suite(&bytes).inspect_err(|code| {
             log.write(
                 "WARN",
                 "skill.decode",
@@ -36,6 +55,30 @@ pub(in crate::setup) async fn read_skill(
         429 => Err("rateLimited"),
         _ => Err("network"),
     }
+}
+
+fn decode_suite(bytes: &[u8]) -> Result<String> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| "invalidSkill")?
+        .trim_start_matches('\u{feff}');
+    let markdown = if text.trim_start().starts_with('{') {
+        let value: Value = serde_json::from_str(text).map_err(|_| "invalidSkill")?;
+        if value["object"] != "sub2api.setup_skill" || value["platform"] != "suite" {
+            return Err("invalidSkill");
+        }
+        value["data"].as_str().ok_or("invalidSkill")?.to_owned()
+    } else {
+        text.to_owned()
+    };
+    let normalized = markdown.replace("\r\n", "\n");
+    let (front, _) = normalized
+        .strip_prefix("---\n")
+        .and_then(|s| s.split_once("\n---\n"))
+        .ok_or("invalidSkill")?;
+    if !front.lines().any(|line| line == "name: setup-suite") {
+        return Err("invalidSkill");
+    }
+    Ok(markdown)
 }
 
 pub(in crate::setup) fn select(
@@ -76,6 +119,7 @@ pub(in crate::setup) fn select(
     Ok((client, skill))
 }
 
+#[cfg(test)]
 fn decode_response(endpoint: &str, bytes: &[u8]) -> Result<Bundle> {
     if let Ok(value) = serde_json::from_slice::<Value>(bytes) {
         if value.get("data").is_some() || value.get("object").is_some() {
@@ -92,6 +136,7 @@ fn decode_response(endpoint: &str, bytes: &[u8]) -> Result<Bundle> {
 }
 
 // 兼容已发布过的 Markdown + JSON 清单与结构化 Bundle。
+#[cfg(test)]
 pub(super) fn decode_bundle(bytes: &[u8]) -> Result<Bundle> {
     let body = std::str::from_utf8(bytes)
         .map_err(|_| "invalidSkill")?
@@ -161,6 +206,7 @@ pub(super) fn decode_bundle(bytes: &[u8]) -> Result<Bundle> {
     })
 }
 
+#[cfg(test)]
 fn register(
     found: &mut Option<(Value, Range<usize>)>,
     value: Value,
@@ -255,29 +301,15 @@ mod tests {
     #[test]
     fn single_file_skills_resolve_through_their_gateway_routes() {
         for (family, tool, product, markdown) in [
-            (
-                "gpt",
-                "Codex",
-                "codex-desktop",
-                include_str!("../../../../skills/setup-codex/SKILL.md"),
-            ),
-            (
-                "claude",
-                "Claude Code",
-                "claude-code",
-                include_str!("../../../../skills/setup-claude/SKILL.md"),
-            ),
-            (
-                "gemini",
-                "Antigravity CLI",
-                "antigravity-cli",
-                include_str!("../../../../skills/setup-gemini/SKILL.md"),
-            ),
+            ("gpt", "Codex", "codex-desktop", LOCAL_SUITE),
+            ("claude", "Claude Code", "claude-code", LOCAL_SUITE),
+            ("gemini", "Antigravity CLI", "antigravity-cli", LOCAL_SUITE),
         ] {
             let route = endpoint(family).unwrap();
             let markdown = markdown.replace("\r\n", "\n").replace('\n', "\r\n");
             let response = json!({"object":"sub2api.setup_skill","platform":route.rsplit('/').next().unwrap(),"data":markdown});
-            let bundle = decode_response(route, &serde_json::to_vec(&response).unwrap()).unwrap();
+            let doc = decode_suite(&serde_json::to_vec(&response).unwrap()).unwrap();
+            let bundle = super::super::component_bundle(&doc, family).unwrap();
             let group = ModelFamily {
                 family: family.into(),
                 family_name: family.into(),
@@ -290,10 +322,7 @@ mod tests {
             }
             let (_, skill) = result.unwrap();
             assert_eq!(skill.target.product, product);
-            assert_eq!(
-                skill.bundle.instructions,
-                markdown.split_once("## 发布清单\r\n").unwrap().0
-            );
+            assert_eq!(skill.bundle.instructions, markdown);
         }
     }
 
@@ -388,7 +417,8 @@ mod tests {
             ("gemini", "Antigravity CLI"),
         ] {
             let url = endpoint(family).unwrap();
-            let remote = read_skill(&log, url, client.get(url), &key).await;
+            let doc = read_suite(&log, url, client.get(url), &key).await.unwrap();
+            let remote = super::super::component_bundle(&doc, family);
             let group = crate::setup::models::ModelFamily {
                 family: family.into(),
                 family_name: family.into(),
@@ -409,23 +439,25 @@ mod tests {
         let client = http::client_builder().no_proxy().build().unwrap();
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = server.local_addr().unwrap();
-        let url = format!("http://{addr}/v1/setup/claude");
+        let url = format!("http://{addr}/v1/setup/suite");
         for (status, body, expected) in [
-            ("200 OK", "# 安装\n{\"targets\":[]}", Ok(())),
+            ("200 OK", "---\nname: setup-suite\n---\nremote", Ok(("remote", "---\nname: setup-suite\n---\nremote"))),
+            ("200 OK", "private-error", Ok(("local", LOCAL_SUITE))),
             ("401 Unauthorized", "private-error", Err("invalidKey")),
             ("403 Forbidden", "private-error", Err("skillPermission")),
-            ("404 Not Found", "private-error", Err("missingSkill")),
+            ("404 Not Found", "private-error", Ok(("local", LOCAL_SUITE))),
             ("410 Gone", "private-error", Err("withdrawnSkill")),
-            ("429 Too Many Requests", "private-error", Err("rateLimited")),
-            ("302 Found", "private-error", Err("network")),
+            ("429 Too Many Requests", "private-error", Ok(("local", LOCAL_SUITE))),
+            ("503 Service Unavailable", "private-error", Ok(("local", LOCAL_SUITE))),
+            ("302 Found", "private-error", Ok(("local", LOCAL_SUITE))),
         ] {
-            let request = read_skill(&log, "Skill 测试服务", client.get(&url), "fixture-key");
+            let request = load_suite(&log, "Skill 测试服务", client.get(&url), "fixture-key");
             let receive = async {
                 let (mut socket, _) = server.accept().await.unwrap();
                 let mut headers = BufReader::new(&mut socket).lines();
                 assert_eq!(
                     headers.next_line().await.unwrap().as_deref(),
-                    Some("GET /v1/setup/claude HTTP/1.1")
+                    Some("GET /v1/setup/suite HTTP/1.1")
                 );
                 let mut authenticated = false;
                 while let Some(line) = headers.next_line().await.unwrap() {
@@ -442,7 +474,7 @@ mod tests {
                 socket.write_all(response.as_bytes()).await.unwrap();
             };
             let (result, ()) = tokio::join!(request, receive);
-            assert_eq!(result.map(|_| ()), expected);
+            assert_eq!(result.as_ref().map(|(source, doc)| (*source, doc.as_str())).map_err(|code| *code), expected);
         }
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), server.accept())
@@ -490,18 +522,9 @@ mod tests {
 
     #[test]
     fn fixes_routes_and_matches_system_product_and_kind() {
-        assert_eq!(
-            endpoint("gpt"),
-            Some("https://token-matrix.com/v1/setup/chatgpt")
-        );
-        assert_eq!(
-            endpoint("claude"),
-            Some("https://token-matrix.com/v1/setup/claude")
-        );
-        assert_eq!(
-            endpoint("gemini"),
-            Some("https://token-matrix.com/v1/setup/gemini")
-        );
+        assert_eq!(endpoint("gpt"), Some(SUITE_ENDPOINT));
+        assert_eq!(endpoint("claude"), Some(SUITE_ENDPOINT));
+        assert_eq!(endpoint("gemini"), Some(SUITE_ENDPOINT));
         assert_eq!(endpoint("https://other.invalid"), None);
         let arch = match std::env::consts::ARCH {
             "x86_64" => "x64",

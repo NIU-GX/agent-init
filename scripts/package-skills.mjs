@@ -113,6 +113,24 @@ export function validateManifest(manifest, directory) {
   }
 }
 
+export function validateDesktopComponents(components) {
+  for (const id of ['ccswitch', 'orca']) {
+    const targets = components?.[id]?.targets;
+    requireValue(Array.isArray(targets) && targets.length === 6, id + ' 需要六个安装目标');
+    const seen = new Set();
+    for (const {os, arch, version: release, format, artifact, lifecycle} of targets) {
+      const formats = {windows: id === 'ccswitch' ? 'msi' : 'exe', macos: 'dmg', linux: 'AppImage'};
+      const key = `${os}/${arch}`;
+      requireValue(Object.hasOwn(formats, os) && format === formats[os] && ['x64', 'arm64'].includes(arch) && !seen.has(key), id + ' 安装目标无效');
+      seen.add(key);
+      requireValue(matches(release, version) && matches(lifecycle?.minimum, version) &&
+        release.localeCompare(lifecycle.minimum, 'en', {numeric:true}) >= 0, id + ' 版本范围无效');
+      requireValue(matches(artifact?.sha256, /^[a-f0-9]{64}$/) && Array.isArray(artifact.urls) && artifact.urls.length, id + ' 缺少下载地址或 SHA-256');
+      artifact.urls.forEach(httpsUrl);
+    }
+  }
+}
+
 export function parseSkill(markdown) {
   const parts = markdown.split(/^## 发布清单\r?\n/m);
   const block = parts.length === 2 && /^```json\r?\n([\s\S]+)\r?\n```$/.exec(parts[1].trim());
@@ -122,20 +140,23 @@ export function parseSkill(markdown) {
 
 export async function readBundles(root = sourceRoot) {
   const bundles = [];
-  // 浏览器预览从本地 Skill 目录打包安装说明和清单。
-  for (const directory of ['setup-claude', 'setup-codex', 'setup-gemini']) {
-    const folder = join(root, directory);
+    const folder = join(root, 'setup-suite');
     requireValue((await lstat(folder)).isDirectory(), 'Skill 目录不能是链接');
     const file = join(folder, 'SKILL.md');
     requireValue((await lstat(file)).isFile(), '只接受普通文件 ' + file);
-    const { manifest, instructions } = parseSkill(await readFile(file, 'utf8'));
+    const { manifest: suite, instructions } = parseSkill(await readFile(file, 'utf8'));
+  // 旧预览协议按平台索引，从同一正文生成各组件的预览记录。
+  validateDesktopComponents(suite.components);
+  for (const platform of ['codex', 'claude', 'gemini']) {
+    const manifest = suite.components[platform];
+    const directory = manifest.name;
     // 旧版 Gemini 源文件同时包含已退役客户端，预览包只签入可选产品。
     if (directory === 'setup-gemini' && Array.isArray(manifest.targets)) {
       manifest.targets = manifest.targets.filter(target => target.product !== 'gemini-cli');
     }
     validateManifest(manifest, directory);
     const frontmatter = /^---\n([\s\S]+?)\n---\n([\s\S]+)$/.exec(instructions.replaceAll('\r\n', '\n'));
-    requireValue(frontmatter && frontmatter[1].split('\n').includes('name: ' + directory) &&
+    requireValue(frontmatter && frontmatter[1].split('\n').includes('name: setup-suite') &&
       /^description: \S.+$/m.test(frontmatter[1]) && frontmatter[2].trim(), '无效的 Skill 入口 ' + directory);
     const bytes = Buffer.from(JSON.stringify({ manifest, instructions }) + '\n');
     const sha256 = createHash('sha256').update(bytes).digest('hex');

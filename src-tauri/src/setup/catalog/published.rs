@@ -1,8 +1,35 @@
 use super::Bundle;
 use crate::setup::Result;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 
-// 网关的 data 是 Markdown。只从“发布清单”读取目标，说明正文可能含有示例命令和网址。
+pub(in crate::setup) fn component_bundle(markdown: &str, family: &str) -> Result<Bundle> {
+    let section = markdown
+        .split_once("## 发布清单")
+        .ok_or("invalidManifest")?
+        .1
+        .trim();
+    let raw = section
+        .strip_prefix("```json")
+        .and_then(|v| v.strip_suffix("```"))
+        .ok_or("invalidManifest")?;
+    let doc: Value = serde_json::from_str(raw).map_err(|_| "invalidManifest")?;
+    let id = match family {
+        "gpt" | "codex" => "codex",
+        "claude" => "claude",
+        "gemini" | "antigravity" => "gemini",
+        _ => return Err("unknownTool"),
+    };
+    let manifest = doc["components"].get(id).ok_or("invalidManifest")?.clone();
+    Ok(Bundle {
+        manifest,
+        instructions: markdown.to_owned(),
+    })
+}
+
+// 读取历史版本的独立发布清单。
+#[cfg(test)]
 pub(super) fn bundle(markdown: &str) -> Result<Bundle> {
     let offset = markdown
         .split_inclusive('\n')
@@ -104,6 +131,7 @@ pub(super) fn bundle(markdown: &str) -> Result<Bundle> {
     })
 }
 
+#[cfg(test)]
 fn quoted(text: &str) -> Result<&str> {
     text.trim_start()
         .strip_prefix('`')
@@ -113,10 +141,12 @@ fn quoted(text: &str) -> Result<&str> {
         .ok_or("invalidManifest")
 }
 
+#[cfg(test)]
 fn after<'a>(text: &'a str, label: &str) -> Result<&'a str> {
     quoted(text.split_once(label).ok_or("invalidManifest")?.1)
 }
 
+#[cfg(test)]
 fn install_file(product: &str, action: &str, os: &str, arch: &str) -> Result<Value> {
     let (operation, member) = match product {
         "codex" => (

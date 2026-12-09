@@ -132,11 +132,11 @@ impl Setup {
             )
         } else {
             let endpoint = catalog::endpoint(&group.family).ok_or("unavailable")?;
-            let remote =
-                catalog::read_skill(&self.log, endpoint, self.client.get(endpoint), key).await;
+            let (source, doc) =
+                catalog::load_suite(&self.log, endpoint, self.client.get(endpoint), key).await?;
             (
-                "remote",
-                remote.and_then(|bundle| catalog::select_remote(bundle, group)),
+                source,
+                catalog::component_bundle(&doc, &group.family).and_then(|bundle| catalog::select_remote(bundle, group)),
             )
         };
         let (client, skill) = result.inspect_err(|why| {

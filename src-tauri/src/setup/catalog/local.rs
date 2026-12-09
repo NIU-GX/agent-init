@@ -8,14 +8,12 @@ pub(in crate::setup) fn target(
     product: &str,
     kind: &str,
 ) -> Result<ResolvedSkill> {
-    let folder = root.join(match platform {
-        "codex" => "setup-codex",
-        "claude" => "setup-claude",
-        "antigravity" => "setup-gemini",
-        _ => return Err("unknownTool"),
-    });
+    if !matches!(platform, "codex" | "claude" | "antigravity") {
+        return Err("unknownTool");
+    }
+    let folder = root.join("setup-suite");
     let markdown = fs::read_to_string(folder.join("SKILL.md")).map_err(|_| "localSkillMissing")?;
-    let bundle = super::published::bundle(&markdown).map_err(|_| "localSkillInvalid")?;
+    let bundle = super::component_bundle(&markdown, platform).map_err(|_| "localSkillInvalid")?;
     bundle
         .resolve(platform, product, kind)
         .map_err(|code| match code {
@@ -106,7 +104,7 @@ mod tests {
             local("../setup-codex", "codex-desktop", "desktop"),
             Some("unknownTool")
         );
-        let desktop = dir.path().join("setup-codex");
+        let desktop = dir.path().join("setup-suite");
         fs::create_dir(&desktop).unwrap();
         fs::write(desktop.join("SKILL.md"), "# Desktop").unwrap();
         assert_eq!(
@@ -126,7 +124,10 @@ mod tests {
             record["arch"] = json!(arch);
             fs::write(
                 desktop.join("SKILL.md"),
-                format!("# Test\n## 发布清单\n```json\n{manifest}\n```"),
+                format!(
+                    "# Test\n## 发布清单\n```json\n{}\n```",
+                    json!({"components":{"codex":manifest}})
+                ),
             )
             .unwrap();
             assert_eq!(

@@ -4,7 +4,8 @@ use std::collections::HashSet;
 pub(super) mod local;
 mod published;
 mod remote;
-pub(super) use remote::{endpoint, read_skill, select as select_remote};
+pub(super) use remote::{endpoint, load_suite, select as select_remote, LOCAL_SUITE, SUITE_ENDPOINT};
+pub(super) use published::component_bundle;
 
 pub const MAX_RESPONSE: usize = 1024 * 1024;
 

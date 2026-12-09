@@ -20,7 +20,7 @@ AGENTS = {
 
 
 def skill_markdown(platform):
-    folder = Path(__file__).resolve().parents[2] / "skills" / ("setup-" + platform)
+    folder = Path(__file__).resolve().parents[2] / "skills" / "setup-suite"
     return (folder / "SKILL.md").read_text(encoding="utf-8")
 
 
@@ -29,7 +29,7 @@ def skill_manifest(platform):
     lines = release.strip().splitlines()
     if lines[0] != "```json" or lines[-1] != "```":
         raise ValueError(f"无效的 Skill 发布清单：{platform}")
-    return json.loads("\n".join(lines[1:-1]))
+    return json.loads("\n".join(lines[1:-1]))['components'][platform]
 
 
 def catalog(agent):

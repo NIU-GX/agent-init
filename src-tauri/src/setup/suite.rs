@@ -68,18 +68,6 @@ impl Component {
         }
         Ok(())
     }
-    fn skill(self) -> &'static str {
-        match self {
-            Self::Ccswitch => include_str!("../../../skills/setup-ccswitch/SKILL.md"),
-            Self::Orca => include_str!("../../../skills/setup-orca/SKILL.md"),
-            Self::Codex => include_str!("../../../skills/setup-codex/SKILL.md")
-                .split("## 发布清单")
-                .next()
-                .unwrap(),
-            Self::Claude => include_str!("../../../skills/setup-claude/SKILL.md"),
-            Self::Agy => include_str!("../../../skills/setup-gemini/SKILL.md"),
-        }
-    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -432,6 +420,7 @@ fn import_link(c: Component, key: &str, model: &str) -> Result<reqwest::Url> {
 }
 async fn run_component_skill<'a>(
     binary: &Path,
+    instructions: &str,
     root: &Path,
     c: Component,
     models: &'a models::Models,
@@ -460,7 +449,7 @@ async fn run_component_skill<'a>(
         let attempt = pi::execute_skill(
             binary,
             dir.path(),
-            c.skill(),
+            instructions,
             context,
             key,
             &p.log,
@@ -481,6 +470,7 @@ async fn run_component_skill<'a>(
 }
 async fn install(
     setup: &Setup,
+    instructions: &str,
     c: Component,
     models: &models::Models,
     key: &str,
@@ -488,6 +478,7 @@ async fn install(
 ) -> Result<Receipt> {
     let (startup, dir, result) = run_component_skill(
         &setup.pi_binary,
+        instructions,
         &setup.root,
         c,
         models,
@@ -590,6 +581,7 @@ fn validate_name(c: Component, path: &Path, script: Option<&Path>) -> Result<()>
 }
 async fn prepare(
     setup: &Setup,
+    instructions: &str,
     c: Component,
     fallback: Component,
     key: &str,
@@ -616,7 +608,7 @@ async fn prepare(
             if let Some(minimum) = c.minimum_version() {
                 p.event(format!("正在检测已有安装，低于 {minimum} 时通过原渠道升级"));
             }
-            let mut new = install(setup, c, &models, key, p).await?;
+            let mut new = install(setup, instructions, c, &models, key, p).await?;
             if let Some(previous) = old {
                 new.submitted = previous.submitted;
             }
@@ -648,6 +640,13 @@ pub(super) async fn run(setup: &Setup, retry: bool) -> Result<Value> {
         .map(|r| r.id)
         .collect();
     let fallback = *ids.get(2).ok_or("noClientModel")?;
+    let instructions = if cfg!(any(all(dev, debug_assertions), feature = "local-skills")) {
+        super::catalog::LOCAL_SUITE.to_owned()
+    } else {
+        let url = super::catalog::SUITE_ENDPOINT;
+        let (_, doc) = super::catalog::load_suite(&setup.log, url, setup.client.get(url), &key).await?;
+        doc
+    };
     {
         let mut s = setup.suite.state.lock().unwrap();
         s.running = true;
@@ -682,7 +681,7 @@ pub(super) async fn run(setup: &Setup, retry: bool) -> Result<Value> {
         }
         let p = Progress::new(setup, c);
         setup.suite.row(c, "running", "开始准备组件");
-        match prepare(setup, c, fallback, &key, &p).await {
+        match prepare(setup, &instructions, c, fallback, &key, &p).await {
             Ok(true) => {
                 p.event("组件安装入口已核验".into());
                 setup.suite.row(c, "ready", "已就绪");
@@ -826,6 +825,10 @@ async fn probe(c: Component, entry: &VerifiedEntry) -> Result<()> {
         .map_err(|_| "probeTimeout")?
         .map_err(|_| "clientExit")?;
     if !out.status.success() {
+        if c == Component::Agy && serde_json::from_slice::<Value>(&out.stdout)
+            .is_ok_and(|doc| doc["finished_reason"] == "print_timeout") {
+            return Err("probeTimeout");
+        }
         return Err("clientExit");
     }
     let reply = if c == Component::Codex {
@@ -907,6 +910,48 @@ fn codex_gateway_is_trusted(path: &Path) -> Result<bool> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "手动在本机使用已保存的 Key 和工作区 Skill 验收套件"]
+    async fn live_local_suite_with_saved_connection() {
+        let mode = std::env::var("AGENT_INIT_LOCAL_SUITE").expect("选择 plan、install、resume 或 verify");
+        assert!(matches!(mode.as_str(), "plan" | "install" | "resume" | "verify"));
+        assert!(cfg!(feature = "local-skills"));
+        let data = PathBuf::from(std::env::var_os("APPDATA").unwrap()).join("com.agentinit.app");
+        let resources = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+        let setup = Setup::new(data, resources).unwrap();
+        let plan = connect(&setup, None).await.expect("用已保存的 Key 获取安装计划");
+        let rows = plan["rows"].as_array().expect("缺少连接或安装计划");
+        assert!(rows.len() >= 3);
+        for row in rows { println!("计划 {} {}", row["id"], row["status"]); }
+        if mode == "plan" { return; }
+        if mode == "verify" {
+            let key = load_connection().unwrap().unwrap();
+            let mut failures = Vec::new();
+            for row in rows {
+                let component: Component = serde_json::from_value(row["id"].clone()).unwrap();
+                let receipt = receipt(&setup.root, component).unwrap().unwrap();
+                receipt.validate(component).unwrap();
+                if component.agent().is_some() {
+                    let result = match check_live_config(component, &key) {
+                        Ok(()) => probe(component, &receipt.entry).await,
+                        Err(code) => Err(code),
+                    };
+                    println!("连接 {} {:?}", component.id(), result);
+                    if let Err(code) = result { failures.push((component.id(), code)); }
+                }
+            }
+            assert!(failures.is_empty(), "{failures:?}");
+            return;
+        }
+        if mode == "install" { assert!(rows.iter().all(|row| row["status"] == "pending")); }
+        let result = run(&setup, false).await.unwrap();
+        for row in result["rows"].as_array().unwrap() {
+            println!("安装 {} {} {}", row["id"], row["status"], row["message"]);
+            assert!(matches!(row["status"].as_str(), Some("ready" | "prepared")));
+        }
+    }
+
     #[tokio::test]
     #[ignore = "显式设置 AGENT_INIT_INSTALL_ORCA=1 后使用本机授权安装并验证 Orca"]
     async fn live_orca_install_with_saved_connection() {
@@ -919,7 +964,7 @@ mod tests {
         let key = load_connection().unwrap().unwrap();
         let progress = Progress::new(&setup, Component::Orca);
         assert!(
-            prepare(&setup, Component::Orca, Component::Codex, &key, &progress)
+            prepare(&setup, super::super::catalog::LOCAL_SUITE, Component::Orca, Component::Codex, &key, &progress)
                 .await
                 .unwrap()
         );
@@ -975,6 +1020,7 @@ mod tests {
             Duration::from_secs(50),
             run_component_skill(
                 &binary,
+                super::super::catalog::LOCAL_SUITE,
                 dir.path(),
                 Component::Orca,
                 &models,

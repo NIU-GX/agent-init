@@ -87,10 +87,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply({}, status=401)
         elif self.path == "/v1/models":
             self.reply(catalog(self.server.agent))
-        elif self.path in ("/v1/setup/chatgpt", "/v1/setup/claude", "/v1/setup/gemini"):
-            route = self.path.rsplit("/", 1)[1]
-            data = skill_markdown("codex" if route == "chatgpt" else route)
-            self.reply({"object": "sub2api.setup_skill", "platform": route, "data": data})
+        elif self.path == "/v1/setup/suite":
+            self.reply({"object": "sub2api.setup_skill", "platform": "suite", "data": skill_markdown("suite")})
         else:
             self.reply({}, status=404)
 
