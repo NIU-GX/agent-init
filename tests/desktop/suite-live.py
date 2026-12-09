@@ -28,7 +28,7 @@ def run():
     with tempfile.TemporaryDirectory() as tmp:
         result = Path(tmp) / 'result.json'
         env = dict(os.environ, DESKTOP_AGENT='suite', DESKTOP_RESULT=str(result))
-        app = subprocess.Popen([os.environ['DESKTOP_EXECUTABLE']], cwd=tmp, env=env,
+        app = subprocess.Popen([os.environ['DESKTOP_EXECUTABLE']], cwd=tempfile.gettempdir(), env=env,
                                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             app.stdin.write(key.encode())

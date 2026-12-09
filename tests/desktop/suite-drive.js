@@ -40,7 +40,11 @@ async function driveSuite({ key }) {
         await Promise.resolve(); // Vue 先刷新 busy，避免把点击前的按钮误认为探针已经结束。
         await until(() => row(id).dataset.state === 'ready' || button('验证连接', row(id)), 160000);
         if (row(id).dataset.state === 'ready') break;
-        if (!row(id).textContent.includes('configConflict') || Date.now() >= end) throw Error();
+        const code = row(id).textContent.match(/验证未通过，可修正配置后重试 · ([A-Za-z]+)/)?.[1];
+        if (code !== 'configConflict' || Date.now() >= end) {
+          if (['configConflict', 'probeTimeout', 'clientExit', 'probeResponse', 'instanceChanged'].includes(code)) stage += ` (${code})`;
+          throw Error();
+        }
         await pause(1000);
       } while (true);
     }
