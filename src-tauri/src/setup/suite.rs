@@ -803,9 +803,10 @@ async fn probe(c: Component, entry: &VerifiedEntry) -> Result<()> {
         }
         Component::Agy => {
             cmd.env("GEMINI_CLI_TRUST_WORKSPACE", "true");
+            cmd.env("AGY_LLM_GATEWAY_MODELS", &entry.model);
             cmd.args([
                 "--model",
-                &format!("gemini-api://{}", entry.model),
+                &entry.model,
                 "-p",
                 &prompt,
                 "--output-format",
