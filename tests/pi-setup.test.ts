@@ -16,6 +16,9 @@ test("线上预检只读取授权渠道并拒绝旧 Skill、缺失权限和错�
     return Response.json({object:'sub2api.setup_skill', platform:'suite', data:markdown});
   };
   assert.deepEqual(await verifyPublished('fixture', false, mock), ['codex']);
+  const missing = (url, options) => url.endsWith('/setup/suite')
+    ? Promise.resolve(new Response(null, {status:404})) : mock(url, options);
+  assert.deepEqual(await verifyPublished('fixture', false, missing), ['codex']);
   await assert.rejects(verifyPublished('fixture', true, mock), /授权渠道不足/);
   await assert.rejects(verifyPublished('invalid', false, mock), /401/);
   markdown = '旧版安装说明';
