@@ -48,6 +48,7 @@ pub(super) struct AvailablePlatforms {
 #[serde(rename_all = "camelCase")]
 pub(super) struct ModelFamily {
     pub family: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub family_name: String,
     pub tools: Vec<String>,
 }

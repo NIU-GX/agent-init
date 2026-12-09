@@ -45,6 +45,7 @@ if (operation === 'configure') {
     [process.execPath, script, 'configure', credential].map(quote).join(' ');
   let step = 0;
   let sessions = 0;
+  let retriedSuiteInference = false;
   function next(body) {
     if (!body.messages.some(message => message.role === 'tool')) {
       step = 0;
@@ -54,6 +55,17 @@ if (operation === 'configure') {
     const last = body.messages.at(-1).content;
     const call = (name, args) => ({ role: 'assistant', tool_calls: [{ index: 0, id: `call_${step}`,
       type: 'function', function: { name, arguments: JSON.stringify(args) } }] });
+    if (scenario === 'suite') {
+      switch (++step) {
+        case 1: return call('read', {path: 'active-skill/SKILL.md'});
+        case 2: assert.ok(last.includes('setup-orca')); return call('read', {path: 'setup-context.json'});
+        case 3: context=JSON.parse(last); assert.equal(context.operation, 'installComponent');
+          return call('run_command', {purpose:'checkVersion', program:process.execPath, args:['--version']});
+        case 4: assert.equal(JSON.parse(last).code, 0);
+          return call('write', {path:'skill-result.json',content:JSON.stringify({challenge:context.challenge,version:'1.2.3',program:process.execPath})});
+        default: return {role:'assistant',content:'完成'};
+      }
+    }
     switch (++step) {
       case 1:
         const prompt = JSON.stringify(last);
@@ -139,6 +151,17 @@ if (operation === 'configure') {
       }
       assert.equal(request.url, '/v1/chat/completions');
       assert.ok(!raw.includes(key), '密钥进入了模型请求');
+      if (scenario === 'suite' && body.model === 'gpt-unavailable') {
+        response.writeHead(400, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({error:{message:'model_not_found'}}));
+        return;
+      }
+      if (scenario === 'suite' && step === 3 && !retriedSuiteInference) {
+        retriedSuiteInference = true;
+        response.writeHead(429, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({error:{message:'rate_limit_exceeded private-retry-fixture'}}));
+        return;
+      }
       const delta = next(body);
       const chunk = (delta, finish_reason) => 'data: ' + JSON.stringify({ id: 'fixture', created: 1,
         object: 'chat.completion.chunk', model: 'gpt-pi', choices: [{ index: 0, delta, finish_reason }] }) + '\n\n';

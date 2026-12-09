@@ -1,6 +1,6 @@
 # agent-init
 
-轻量级跨平台桌面工具，基于 Tauri 2、Vue 3 和 TypeScript。桌面客户端提供 Codex、Claude、Gemini 的安装向导，先连接 Token Matrix API Key，再选择授权的平台。
+轻量级跨平台桌面工具，基于 Tauri 2、Vue 3 和 TypeScript。桌面客户端根据 Token Matrix API Key 准备 CC Switch、Orca 和授权的 Agent。
 
 ## 技术栈
 
@@ -44,7 +44,7 @@ npm run tauri build
 
 ### GitHub Actions 打包与发布
 
-提交 PR 或推送到 `main` 时，GitHub Actions 在 Windows 上构建前端并运行 Node、Playwright 和 Rust 测试。同一 PR 的新运行会取消旧运行。手动运行「桌面端 CI/CD」可按平台和客户端排查安装问题，操作见[测试规则](./TESTING.md)。推送版本标签时会构建以下六个正式安装包。
+提交 PR、推送到 `main` 或手动运行「桌面端 CI/CD」时，GitHub Actions 在 Windows 上运行构建、Node、Playwright、Rust 和套件安装夹具测试。同一 PR 的新运行会取消旧运行。远程 Skill 更新前暂停真实安装验收，详见[测试规则](./TESTING.md)。通过发布验收后会构建以下六个正式安装包。
 
 | 系统 | 架构 | 安装包 |
 | --- | --- | --- |
@@ -61,7 +61,7 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-独立的「发布桌面安装包」可由版本标签触发，也可在 Actions 选择 `main` 并输入已有标签手动运行。流程复用同一提交已成功的八项桌面验收，再构建六个正式包并发布 GitHub Release。发布前可用本地网关完成全部验收，无需真实模型额度。
+独立的「发布桌面安装包」可由版本标签触发，也可在 Actions 选择 `main` 并输入已有标签手动运行。远程 Agent Skill 更新后，在「桌面端 CI/CD」勾选线上验收即可使用 `TOKEN_MATRIX_E2E_KEY` 验证授权组件。发布需要同一提交在全部三个平台通过完整套件验收，具体参数见[测试规则](./TESTING.md)。
 
 ## OpenSpec 工作流
 
@@ -87,37 +87,15 @@ package.json 中通过 overrides 将 OpenSpec 的间接依赖 cross-spawn 固定
 
 ## 安装向导
 
-首次打开桌面客户端，粘贴 Token Matrix API Key 并点击「连接并查看平台」。桌面端按模型清单的 `family` 展示平台。同一家族只显示一张卡片，副标题显示该家族 Skill 为本机选中的客户端。验证成功的 Key 保存在系统凭据库，重启会自动复验。点击「更换 API Key」可切换连接，新密钥验证失败时仍保留原密钥。旧版各平台保存的是同一把密钥时会自动复验并迁移；有多把不同密钥时需要选择其中一把重新连接。
+输入 Token Matrix API Key 并验证后，安装页按模型目录的 `family` 和 `tools` 生成计划。支持 Codex CLI、Claude Code 和 Antigravity CLI（`agy`）。点击「开始安装」后，随包 Pi 使用授权 GPT，依次运行 `skills/` 下对应的安装 Skill，核验并复用已有程序。CC Switch 和 Orca 的安装 Skill 随宿主打包。页面展示当前动作、已就绪数、执行时间和最近 120 条活动。诊断日志记录工具、关联任务、耗时和错误类别。
 
-配置 Codex 或 Claude 时，Skill 会将当前 Key 分别写入用户级 `config.toml` 的 `model_providers.OpenAI.experimental_bearer_token` 或 `settings.json` 的 `env.ANTHROPIC_AUTH_TOKEN`。配置文件及其恢复备份可能包含密钥。更换安装助手的 Key 后，在对应平台点击「开始安装」，验证成功后新建会话。
+首次配置时，助手把供应商链接交给已安装的 CC Switch。请确认导入并启用 Token Matrix，然后回到助手点击「已确认，验证」。助手核对活动配置，并通过实际客户端请求随机口令。已交付的导入请求会被记录，重试或重启后可继续验证；如果取消了导入，可以手动重新打开导入窗口。之后通过「管理配置」在 CC Switch 修改 Key、模型、供应商及备份。
 
-开发版与发布版共用模型目录。`GET https://token-matrix.com/v1/models` 返回模型记录，`id` 为模型标识，`family` 为平台类型，`tools` 列出该模型支持的工具。只有同时匹配所选平台和工具的文本模型才进入该客户端的候选清单。
-
-| 平台 family | 远程安装目标 | 开发客户端 | 同域 Skill 路由 |
-| --- | --- | --- | --- |
-| `gpt` | Codex CLI | Codex Desktop | `GET /v1/setup/chatgpt` |
-| `claude` | Claude Code | Claude Code | `GET /v1/setup/claude` |
-| `gemini` | Antigravity CLI | Antigravity CLI | `GET /v1/setup/gemini` |
-
-Skill 请求携带与模型列表相同的 `Authorization: Bearer <Key>`。接口返回 JSON 对象，`object` 为 `sub2api.setup_skill`，`platform` 对应路由末段，`data` 为 Markdown。桌面端从「发布清单」读取目标版本、安装渠道、主备下载地址和校验值，按本机系统、架构和模型权限选择目标。安装时按清单校验 SHA-256 或 SHA-512。
-
-运行 `npm run tauri dev` 时，平台列表和安装任务直接读取仓库 `skills/setup-*/SKILL.md`。每个平台的安装说明和 JSON 发布清单都在同一个文件中。运行 `npm run tauri build` 生成的应用只从上表的 HTTPS 接口取得 Skill，安装包省去本地 Skill。远程获取失败时，界面显示对应原因，可重试。Gemini 平台只选择 Antigravity CLI。本机试用构建可运行 `npm run tauri -- build --debug --no-bundle --features local-skills`，该构建直接读取此工作区的 Skill。安装日志中的 `skill.source` 记录所用来源。
-
-桌面开发和打包会先运行 `npm run pi:prepare`，按系统和架构获取 Pi v1.7.0 的官方压缩包，校验固定 SHA-256 后将可执行程序及资源放入应用。构建机可用 `PI_ARCHIVE_FILE` 指定已下载的同版本压缩包。Windows、macOS、Linux 各自在目标系统构建，支持 x64 和 arm64。
-
-随包 Pi 的启动脚本用本次提交或本机保存的 Key 请求 `GET https://token-matrix.com/v1/models`，优先用创建时间较新或同系列版本较高的 GPT 文本模型启动 Pi。Pi 使用同一把 Key 发起推理，从匹配所选平台和工具的候选中优先选择最新旗舰，参考代际、版本、网关提供的创建时间及协议兼容证据。诊断日志中的 `[models.pi]` 记录启动模型的调用名、协议和协议来源。`[pi.inference]` 记录每轮耗时和服务错误线索，`[pi.retry]` 记录同一启动模型的重试序号和计划延时，`[models.client]` 记录最终选中的客户端模型。所有 Pi 启动和重试候选都必须是 GPT。选模后 Pi 读取平台 Skill，直接使用命令和文件工具检测环境、安装、升级并准备用户配置。Pi 按 Skill 直接运行客户端，以实际进程返回的挑战验收，保存经核验的启动入口和离线恢复步骤。独立浏览器模拟器可通过 `npm run skills:preview` 启动。
-
-安装验证通过后，再次打开助手会直接进入已安装客户端的操作页。有多个已安装客户端时，先在平台目录选择客户端。点击「开始使用」由本机直接打开客户端。
-
-「还原原配置」使用本机备份恢复该客户端最近一次成功安装前的连接配置，随后清除该客户端的助手密钥和安装记录。备份校验失败或受管字段发生冲突时，助手会提示核对配置。旧版安装沿用当时保存的备份，连续配置后可能只保留首次接管前的原值。
+至少一个 Agent 验证通过且 Orca 已就绪时，可点击「打开 Orca」。在 Orca 的 Agent 选择器中启动对应工具。其他失败项可以单独重试。历史安装的密钥或环境变量若覆盖 CC Switch 的配置，需要在本机检查原设置。
 
 ### 一键导入
 
 安装后，系统会把 `tokenmatrix://` 链接交给安装助手。网页上的 `tokenmatrix://connect?key=<URL 编码的 API Key>` 链接会打开助手并带入这把 Key：未连接时直接验证并连接；已连接时先确认是否替换，取消则保持原连接。验证失败时停在密钥页并显示原因，原密钥保留。其他 `tokenmatrix://` 链接和格式不对的 Key 会被忽略。助手已在运行时，Windows 和 Linux 上再次打开链接会交给现有窗口（单实例），不会再开一个。链接只在本机传递，不会把 Key 发到网络上。
-
-## 验证
-
-Antigravity CLI 使用 Gemini API Key 模式。安装 Skill 在 `~/.gemini/antigravity-cli/settings.json` 设置 `modelProvider` 为 `gemini`，用 `GOOGLE_GEMINI_BASE_URL` 和 `GEMINI_API_KEY` 提供 Token Matrix 连接。Windows 将两项值写入用户环境，macOS 和 Linux 由当前 shell 的启动文件从权限为 `0600` 的文件读取。验证模型回复后迁移旧启动脚本。「开始使用」在新终端执行 `agy`，沿用客户端当前选择的模型。需要临时指定模型时，可在终端运行 `agy --model gemini-api://<模型调用名>`。[配置方式参考](https://docs.aicentos.com/clients/antigravity-cli)
 
 ### 安装日志与问题反馈
 

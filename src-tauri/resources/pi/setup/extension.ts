@@ -41,6 +41,7 @@ export default function (pi) {
     env: Type.Optional(Type.Record(Type.String(),Type.String())), credentialEnv: Type.Optional(Type.Record(Type.String(),Type.Literal("task"))),
   }, async (_id, params, signal) => {
     if (Boolean(params.command) === Boolean(params.program) || (params.program && !isAbsolute(params.program))) throw Error("invalidCommand");
+    if (ctx.operation === "installComponent" && (params.credential || params.credentialEnv)) throw Error("componentCredential");
     const env = {...clientEnvironment(), ...params.env};
     if (params.credential) env.TOKEN_MATRIX_API_KEY = process.env.TOKEN_MATRIX_API_KEY;
     for (const name of Object.keys(params.credentialEnv || {})) env[name] = process.env.TOKEN_MATRIX_API_KEY;

@@ -22,6 +22,7 @@ pub struct Snapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     total: Option<u64>,
     message: &'static str,
+    activity: Option<String>,
     installed: bool,
     can_retry: bool,
 }
@@ -59,6 +60,7 @@ setup_failures! { state,
     "clientVersionFailed" | "discoveryFailed" | "discoveryTimeout" => {
         "读取客户端身份或版本失败，请检查权限后重试。"
     },
+    "upgradeRequired" => "当前版本低于最低要求，需要通过原安装渠道升级。",
     "versionTooNew" => "现有版本高于发布清单的兼容范围，已保留当前安装。",
     "updatePermission" => "系统更新器需要更高权限。请在系统中授权后重试。",
     "updateBusy" => "系统报告文件被占用或另一项安装正在进行。释放占用后可重试。",
@@ -164,6 +166,7 @@ impl Job {
                 downloaded: None,
                 total: None,
                 message: "正在读取平台安装步骤。",
+                activity: None,
                 installed: false,
                 can_retry: false,
             }),
@@ -304,6 +307,16 @@ impl Job {
         if s.status != "running" {
             return;
         }
+        let rank = |p| match p {
+            "verify" => 4,
+            "configure" => 3,
+            "install" | "upgrade" => 2,
+            "download" => 1,
+            _ => 0,
+        };
+        if rank(phase) < rank(s.phase) {
+            return;
+        }
         if s.phase != phase {
             self.log.write(
                 "INFO",
@@ -331,8 +344,26 @@ impl Job {
         }
     }
 
+    pub fn activity(&self, action: &str, complete: bool, failed: bool) {
+        let mut state = self.state.lock().unwrap();
+        if state.status != "running" {
+            return;
+        }
+        let status = if failed {
+            "未完成"
+        } else if complete {
+            "已完成"
+        } else {
+            "进行中"
+        };
+        state.activity = Some(format!("{action} · {status}"));
+    }
+
     pub fn ready(&self) {
         let mut s = self.state.lock().unwrap();
+        if s.status != "running" {
+            return;
+        }
         s.status = "ready";
         s.phase = "verify";
         s.installed = true;
@@ -364,6 +395,7 @@ mod tests {
             downloaded: None,
             total: None,
             message: "",
+            activity: None,
             installed: false,
             can_retry: true,
         };

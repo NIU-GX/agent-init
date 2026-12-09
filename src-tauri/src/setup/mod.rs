@@ -10,6 +10,7 @@ mod models;
 mod pi;
 mod skill_state;
 mod task;
+mod suite;
 
 // 历史安装布局与用户配置的回归夹具，仅在测试构建中编译。
 #[cfg(test)]
@@ -56,6 +57,7 @@ impl std::ops::Deref for RegisteredJob {
 }
 
 pub struct Setup {
+    suite: suite::Suite,
     log: Arc<Diagnostics>,
     jobs: Mutex<HashMap<String, RegisteredJob>>,
     client: Client,
@@ -108,6 +110,7 @@ impl Setup {
             client,
             root: data.join("setup"),
             pi_binary: pi::binary_path(&resources),
+            suite: suite::Suite::default(),
             credential_change: Mutex::new(()),
         })
     }
@@ -151,6 +154,7 @@ impl Setup {
         Ok((client, skill, source))
     }
 
+    #[cfg(test)]
     async fn list_families(&self, families: &[models::ModelFamily], key: &str) -> Result<Value> {
         // 每个家族最多读取一次，权限清单中没有的家族不会收到请求。
         let read = |family: &'static str| async move {
@@ -214,105 +218,6 @@ impl Setup {
             }));
         }
         Ok(json!({ "platforms":platforms, "message":message, "canRetry":message.is_some() }))
-    }
-
-    fn local_platforms(&self, key_hash: Option<&str>) -> Result<Vec<Value>> {
-        let mut rows = Vec::new();
-        for client in catalog::CLIENTS {
-            let record = installed::Installed::load(&self.root, client.id);
-            let unreadable = record.is_err();
-            let record = record.ok().flatten();
-            let can_restore = has_backup(&self.root, client.id)?;
-            if record.is_none() && !can_restore && !unreadable {
-                continue;
-            }
-            let family = record
-                .as_ref()
-                .map_or(default_family(client.id), |r| &r.family);
-            rows.push(json!({"id":client.id,"name":client.tool,"tool":client.tool,
-                "family":family,"familyName":family,"available":false,"canRestore":can_restore,
-                "kind":record.as_ref().map(|r| &r.context["target"]["kind"]),
-                "recordUnreadable":unreadable,"remembered":record.as_ref().is_some_and(|r| Some(r.key_hash.as_str()) == key_hash)}));
-        }
-        Ok(rows)
-    }
-
-    async fn connect(&self, supplied: Option<Zeroizing<String>>) -> Result<Value> {
-        let _guard = self.credential_change.lock().await;
-        let previous = load_connection()?;
-        let legacy = if supplied.is_none() && previous.is_none() {
-            legacy_connection()?
-        } else {
-            None
-        };
-        let Some(key) = supplied.as_ref().or(previous.as_ref()).or(legacy.as_ref()) else {
-            let platforms = self.local_platforms(None)?;
-            return Ok(if platforms.is_empty() {
-                Value::Null
-            } else {
-                json!({"platforms":platforms,"message":"未连接密钥，可以使用本机保存的恢复记录。","canRetry":true})
-            });
-        };
-        if key.is_empty() || key.len() > 4096 || !key.bytes().all(|c| c.is_ascii_graphic()) {
-            return Err("invalidKey");
-        }
-        let changed = previous.as_ref() != Some(key);
-        if changed
-            && self
-                .jobs
-                .lock()
-                .await
-                .values()
-                .any(|job| job.status() == "running")
-        {
-            return Err("connectionBusy");
-        }
-        let key_hash = installed::key_hash(key);
-        let mut catalog = match models::discover(&self.pi_binary, key, &self.log).await {
-            Ok(authorized) => self.list_families(&authorized.platforms, key).await?,
-            Err(code)
-                if supplied.is_none() && (code == "network" || inference_unavailable(code)) =>
-            {
-                let platforms = self.local_platforms(Some(&key_hash))?;
-                if platforms.is_empty() {
-                    return Err(code);
-                }
-                json!({"platforms":platforms,"message":"暂时无法读取在线目录，可管理本机保存的恢复记录。","canRetry":true})
-            }
-            Err(code) => return Err(code),
-        };
-        if let Some(platforms) = catalog["platforms"].as_array_mut() {
-            for row in platforms.iter_mut() {
-                let Some(id) = row["id"].as_str().filter(|id| !id.is_empty()) else {
-                    continue;
-                };
-                let record = installed::Installed::load(&self.root, id);
-                let unreadable = record.is_err();
-                let remembered = record.ok().flatten().is_some_and(|r| {
-                    r.key_hash == key_hash
-                        && row["family"].as_str() == Some(&r.family)
-                        && r.matches_kind(row["kind"].as_str())
-                });
-                let can_restore = has_backup(&self.root, id)?;
-                row["remembered"] = json!(remembered);
-                row["recordUnreadable"] = json!(unreadable);
-                row["canRestore"] = json!(can_restore);
-            }
-            for local in self.local_platforms(Some(&key_hash))? {
-                if local["canRestore"] == true && !platforms.iter().any(|p| p["id"] == local["id"])
-                {
-                    platforms.push(local);
-                }
-            }
-        }
-        if changed {
-            connection_entry()?
-                .set_password(key)
-                .map_err(|_| "storage")?;
-            self.jobs.lock().await.clear();
-            self.log.clear_all_models();
-        }
-        Ok(catalog)
     }
 
     // 调用方在查找任务、准备 Skill 和发布新任务期间持有 credential_change。
@@ -665,6 +570,11 @@ fn read_entry(entry: keyring::Entry) -> Result<Option<Zeroizing<String>>> {
 )]
 pub enum Action {
     LogPath,
+    SuiteRun { retry: bool },
+    SuiteImport { component: String },
+    SuiteStatus,
+    SuiteConfirm { component: String },
+    SuiteOpen { component: String },
     SendFeedback {
         platform: Option<String>,
         family: Option<String>,
@@ -724,6 +634,11 @@ pub async fn setup_execute(
         return Err("unavailable");
     }
     match action {
+        Action::SuiteImport { component } => suite::reimport(&setup, &component).await,
+        Action::SuiteRun { retry } => suite::run(&setup, retry).await,
+        Action::SuiteStatus => Ok(setup.suite.snapshot()),
+        Action::SuiteConfirm { component } => suite::confirm(&setup, &component).await,
+        Action::SuiteOpen { component } => suite::open(&setup, &component),
         Action::LogPath => Ok(json!(setup.log.file)),
         Action::SendFeedback {
             platform,
@@ -752,7 +667,10 @@ pub async fn setup_execute(
             });
             Ok(json!(receive.await.map_err(|_| "launch")?))
         }
-        Action::Connect { key } => setup.connect(key.map(Zeroizing::new)).await,
+        Action::Connect { key } => {
+            let suite = suite::connect(&setup, key.map(Zeroizing::new)).await?;
+            Ok(if suite.is_null() { Value::Null } else { json!({"suite":suite,"platforms":[]}) })
+        },
         Action::HasKey { platform } => {
             let _guard = setup.credential_change.lock().await;
             let saved = read_entry(key_entry(&platform)?)
@@ -940,6 +858,7 @@ mod source_tests {
             client: Client::new(),
             root: dir.path().into(),
             pi_binary: PathBuf::new(),
+            suite: suite::Suite::default(),
             credential_change: Mutex::new(()),
         };
         let skills = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../skills");
@@ -988,6 +907,7 @@ mod source_tests {
             client,
             root: dir.path().into(),
             pi_binary: PathBuf::new(),
+            suite: suite::Suite::default(),
             credential_change: Mutex::new(()),
         };
         let group = models::ModelFamily {

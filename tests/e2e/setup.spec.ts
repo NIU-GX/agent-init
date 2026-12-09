@@ -225,7 +225,7 @@ for (const [code, message] of [
   ["skillPermission", "没有读取此平台 Skill 的权限"],
   ["emptyModelList", "模型列表为空"],
   ["piChoice", "未能选出有效模型"],
-  ["piInferenceTimeout", "选择模型超时"],
+  ["piInferenceTimeout", "等待模型回复超时"],
   ["piInference", "暂时无法调用模型"],
   ["noPiModel", "需要可用的 GPT 模型"],
 ] as const) {

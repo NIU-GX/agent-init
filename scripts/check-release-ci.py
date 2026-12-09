@@ -11,16 +11,9 @@ def pages(endpoint):
 
 
 def full_acceptance(jobs):
-    clients = {
-        "Codex Desktop": ["windows-2025", "macos-15"],
-        "Claude Code CLI": ["windows-2022", "macos-15", "ubuntu-24.04"],
-        "Antigravity CLI": ["windows-2022", "macos-15", "ubuntu-24.04"],
-    }
     passed = {job["name"] for job in jobs if job["conclusion"] == "success"}
-    return "构建与测试" in passed and any(
-        all(f"{mode} {client} / {runner}" in passed
-            for client, runners in clients.items() for runner in runners)
-        for mode in ("真实 Key 线上验收", "本地网关回归")
+    return "构建与测试" in passed and all(
+        f"线上套件 / 完整 / {platform}" in passed for platform in ("windows", "macos", "linux")
     )
 
 
@@ -34,9 +27,9 @@ def main(sha):
                 continue
             jobs = (job for page in pages(f"{actions}/runs/{run['id']}/jobs?per_page=100") for job in page["jobs"])
             if full_acceptance(jobs):
-                print(f"使用已通过的八项验收 {run['html_url']}")
+                print(f"使用三个平台的完整套件验收 {run['html_url']}")
                 return
-    sys.exit("此提交缺少完整验收。请在桌面端 CI/CD 对该提交选择全部平台和客户端，可使用本地网关。")
+    sys.exit("此提交缺少完整套件验收。手动运行桌面端 CI/CD，选择 live、全部平台及 require_all。")
 
 
 if __name__ == "__main__":

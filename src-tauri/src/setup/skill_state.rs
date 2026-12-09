@@ -187,6 +187,16 @@ pub(super) fn checkpoint_if_present(job: &Job) -> Result<()> {
     }
 }
 
+// RPC 事件通过管道传送，宿主可能在下一次写入之后才消费上一次完成事件。
+// 对直接发布到恢复入口的 write，以成功工具调用的内容核对磁盘检查点。
+pub(super) fn script_write(job: &Job, args: &Value) -> Option<String> {
+    let path = Path::new(args["path"].as_str()?);
+    if path != script(&job.root, &job.platform) {
+        return None;
+    }
+    Some(args["content"].as_str()?.to_owned())
+}
+
 // Pi 在脚本发布后、首次修改配置前调用。重复回执必须对应相同字节。
 pub(super) fn checkpoint(job: &Job) -> Result<()> {
     let mut state = State::read(&job.root, &job.platform)?;
@@ -249,7 +259,10 @@ pub(super) fn finish_remove(root: &Path, platform: &str) -> Result<()> {
 
 pub(super) fn check_launch(root: &Path, platform: &str) -> Result<()> {
     if State::read(root, platform)?.pending.is_some()
-        || root.join(format!("connection-{platform}.pending")).try_exists().map_err(|_| "storage")?
+        || root
+            .join(format!("connection-{platform}.pending"))
+            .try_exists()
+            .map_err(|_| "storage")?
     {
         return Err("configConflict");
     }
@@ -441,9 +454,6 @@ mod tests {
         let committed = state.committed.unwrap();
         assert_eq!(committed.instructions, "version 1");
         assert!(verified(root, "claude", committed.offline_hash.as_deref().unwrap()).is_ok());
-        assert_eq!(
-            check_launch(root, "claude"),
-            Err("configConflict")
-        );
+        assert_eq!(check_launch(root, "claude"), Err("configConflict"));
     }
 }

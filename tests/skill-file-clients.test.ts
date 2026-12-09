@@ -10,7 +10,7 @@ import { parseSkill } from '../scripts/package-skills.mjs';
 
 
 for (const platform of ['claude', 'codex']) {
-  const { instructions } = parseSkill(await readFile(new URL(`../skills/setup-${platform}/SKILL.md`, import.meta.url), 'utf8'));
+  const { instructions } = parseSkill(await readFile(new URL(`./fixtures/legacy-skills/setup-${platform}/SKILL.md`, import.meta.url), 'utf8'));
   const [block] = instructions.replaceAll("\r\n", "\n").matchAll(/^```json\n(\{\s*"purpose"[\s\S]*?)\n```$/gm);
   assert.ok(block, `${platform} 缺少直接运行客户端的探针示例`);
   const probe: {purpose: string, program: string, args: string[], cwd: string} = JSON.parse(block[1]);
@@ -135,7 +135,7 @@ for (const platform of ['claude', 'codex']) {
 test('受管 Claude 可在旧进程运行时升级且拒绝覆盖已改变的入口', { skip: process.platform !== 'win32' }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'claude upgrade '));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
-  const markdown = await readFile(new URL('../skills/setup-claude/SKILL.md', import.meta.url), 'utf8');
+  const markdown = await readFile(new URL('./fixtures/legacy-skills/setup-claude/SKILL.md', import.meta.url), 'utf8');
   const recipe = markdown.replaceAll('\r\n', '\n').match(/```powershell\n(function Publish-ClaudeEntry[\s\S]*?)\n```/);
   assert.ok(recipe);
   const script = join(root, 'test.ps1');

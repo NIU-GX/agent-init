@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import SuiteInstall from "./SuiteInstall.vue";
 import FeedbackDialog from "./FeedbackDialog.vue";
 import BrandLogo from "./BrandLogo.vue";
 import PlatformMark from "./PlatformMark.vue";
@@ -9,7 +10,7 @@ import { readText } from "@tauri-apps/plugin-clipboard-manager";
 import codexCover from "./assets/platforms/codex.webp";
 import claudeCover from "./assets/platforms/claude.webp";
 import geminiCover from "./assets/platforms/gemini.webp";
-import { describeError, phases, setup, watchImports, type Platform, type SetupTask } from "./setup";
+import { describeError, phases, setup, watchImports, type Platform, type SetupTask, type SuiteState } from "./setup";
 import "./style.css";
 
 const desktop = setup.desktop();
@@ -26,6 +27,8 @@ function toolLabel(platform: Platform) {
 type Operation = "start" | "connect" | "paste" | "retry" | "cancel" | "launch" | "forget" | "restoreConfig";
 const platforms = ref<Platform[]>([]);
 const connected = ref(false);
+const suite = ref<SuiteState | null>(null);
+const suiteBusy = ref(false);
 const editingKey = ref(true);
 const retrySaved = ref(false);
 const catalogMessage = ref("");
@@ -65,6 +68,7 @@ const submittedAt = ref<number | null>(null);
 const longWait = ref(false);
 const preparing = computed(() => ["start", "retry"].includes(pending.value ?? ""));
 const installSince = computed(() => {
+  if (suiteBusy.value && suite.value?.startedAt) return suite.value.startedAt;
   if (preparing.value) return submittedAt.value;
   if (task.value?.status === "running") return submittedAt.value ?? task.value.startedAt;
   return null;
@@ -89,6 +93,7 @@ let viewGeneration = 0;
 async function connect(value: string | null) {
   const result = await setup.connect(value);
   retrySaved.value = false;
+  suite.value = result?.suite ?? null;
   if (!result) {
     connected.value = false;
     editingKey.value = true;
@@ -131,8 +136,8 @@ function submitKey() {
 // Key from an import link, used once the window is idle.
 const importedKey = ref<string | null>(null);
 let stopImports = () => {};
-watch([importedKey, busy, catalogLoading], () => {
-  if (importedKey.value && !busy.value && !catalogLoading.value) void applyImportedKey();
+watch([importedKey, busy, suiteBusy, catalogLoading], () => {
+  if (importedKey.value && !busy.value && !suiteBusy.value && !catalogLoading.value) void applyImportedKey();
 });
 
 async function applyImportedKey() {
@@ -321,7 +326,7 @@ function cancelReplace() {
       </div>
       <div class="header-actions" role="group" aria-label="窗口操作">
         <button v-if="connected && !editingKey" type="button" class="header-action" title="更换 API Key"
-          :disabled="busy || catalogLoading" @click="replaceKey">
+          :disabled="busy || catalogLoading || suiteBusy" @click="replaceKey">
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <path d="M14.5 3.5a6 6 0 0 0-5.6 8.2L3 17.6V21h3.5v-2.5H9V16h2l1.9-1.9a6 6 0 1 0 1.6-10.6Z" />
             <circle cx="16.5" cy="7.5" r="1" />
@@ -339,7 +344,7 @@ function cancelReplace() {
       </div>
     </header>
     <FeedbackDialog v-if="desktop" ref="feedback" :platform="selected?.id || null" :family="selected?.family ?? null" :connected="connected"
-      :stage="feedbackStage" :since="installSince" />
+      :stage="suite ? (suiteBusy ? 'installing' : suite.rows.some(r => r.status === 'failed') ? 'failed' : suite.rows.every(r => r.status === 'ready') ? 'ready' : 'configuration') : feedbackStage" :since="suite?.startedAt || installSince" />
     <p v-if="longWait" class="feedback" role="status">安装已持续 10 分钟，可提交诊断信息。
       <button class="link" @click="feedback?.open()">反馈安装问题</button>
     </p>
@@ -367,6 +372,7 @@ function cancelReplace() {
           </div>
         </form>
       </section>
+      <SuiteInstall v-else-if="suite" v-model="suite" @busy="suiteBusy = $event" />
       <section v-else-if="!selected" aria-label="平台目录">
         <div ref="cards" class="platforms" :aria-busy="catalogLoading">
           <button v-for="platform in platforms" :key="`${platform.family}-${platform.id}`" class="platform-card"
@@ -429,6 +435,7 @@ function cancelReplace() {
               <h1 ref="title" tabindex="-1">{{ ready ? '准备就绪' : task.status === 'cancelled' ? '已取消' : stopped ? '准备未完成' : phaseTitle }}</h1>
               <svg v-if="ready" class="ready-check" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m6 12 4 4 8-8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>
             </div>
+            <p v-if="task.activity && task.status === 'running'" class="task-activity" role="status">{{ task.activity }}</p>
             <p class="task-message" role="status">{{ task.installed && stopped ? '已安装，连接未完成。' : '' }}{{ task.message }}</p>
             <div v-if="transfer" class="download">
               <progress v-if="transfer.total" :value="transfer.bytes" :max="transfer.total" aria-label="下载进度"></progress>

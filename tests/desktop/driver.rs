@@ -17,9 +17,13 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
                 fs::write(&draft, event.payload()).expect("写入桌面验收结果");
                 fs::rename(draft, file).expect("发布桌面验收结果");
             });
-            let key = env::var("DESKTOP_TEST_KEY").expect("CI 网关需要提供测试 Key");
+            let (key, script) = if agent == "suite" {
+                let key = std::io::read_to_string(std::io::stdin()).expect("读取线上验收 Key");
+                (key, include_str!("suite-drive.js"))
+            } else {
+                (env::var("DESKTOP_TEST_KEY").expect("CI 网关需要提供测试 Key"), include_str!("drive.js"))
+            };
             let args = serde_json::json!({"agent": agent, "key": key});
-            let script = include_str!("drive.js");
             view.eval(format!("({script})({args})"))
                 .expect("启动桌面验收");
         })
