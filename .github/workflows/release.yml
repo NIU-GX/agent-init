@@ -2,24 +2,13 @@ name: 发布桌面安装包
 
 on:
   workflow_call:
-    inputs:
-      tag:
-        description: 待发布的已有版本标签，例如 v0.1.6
-        required: true
-        type: string
-      tested_sha:
-        description: 本次完整验收的提交，快速发布时为空
-        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
+  group: desktop-release
   cancel-in-progress: false
-
-env:
-  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   verify:
@@ -27,6 +16,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       sha: ${{ steps.check.outputs.sha }}
+      tag: ${{ steps.check.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,14 +25,16 @@ jobs:
       - id: check
         shell: bash
         env:
-          TESTED_SHA: ${{ inputs.tested_sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          [[ "$TAG" =~ ^v[0-9][0-9A-Za-z.+-]*$ ]]
-          sha=$(git rev-parse --verify "refs/tags/${TAG}^{commit}")
-          [[ -z "$TESTED_SHA" || "$TESTED_SHA" == "$sha" ]] || { echo '标签与验收提交不一致'; exit 1; }
-          version=$(git show "$sha:src-tauri/tauri.conf.json" | jq -er '.version')
-          [[ "$TAG" == "v$version" ]] || { echo "标签必须匹配桌面版本 v$version"; exit 1; }
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          tag="v$(jq -er '.version' src-tauri/tauri.conf.json)"
+          [[ "$tag" =~ ^v[0-9][0-9A-Za-z.+-]*$ ]]
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            [[ "$(git rev-parse "refs/tags/$tag^{commit}")" == "$GITHUB_SHA" ]] || { echo "标签 $tag 已指向其他提交，请更新应用版本"; exit 1; }
+            if [[ "$(gh release view "$tag" --json isDraft --jq .isDraft)" == false ]]; then echo "$tag 已发布"; exit 1; fi
+          fi
+          echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   package:
     needs: verify
@@ -106,12 +98,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           SHA: ${{ needs.verify.outputs.sha }}
+          TAG: ${{ needs.verify.outputs.tag }}
         run: |
-          current=$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)
-          [[ "$current" == "$SHA" ]] || { echo "标签指向的提交已变化"; exit 1; }
           shopt -s nullglob
           files=(installers/*)
           [[ ${#files[@]} -eq 6 ]] || { echo '需要六个独立的安装包'; exit 1; }
+          if ! gh api "repos/$GH_REPO/git/ref/tags/$TAG" --silent 2>/dev/null; then
+            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" --silent
+          fi
+          ref=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object')
+          while [[ $(jq -r .type <<< "$ref") == tag ]]; do
+            ref=$(gh api "repos/$GH_REPO/git/tags/$(jq -r .sha <<< "$ref")" --jq '.object')
+          done
+          current=$(jq -er 'select(.type == "commit") | .sha' <<< "$ref")
+          [[ "$current" == "$SHA" ]] || { echo '版本标签指向其他提交，已停止发布'; exit 1; }
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --verify-tag --draft --title "Token Matrix $TAG" --generate-notes
           fi

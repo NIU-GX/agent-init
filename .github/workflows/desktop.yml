@@ -6,10 +6,10 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
-      release_tag:
-        description: 发布已有版本标签（留空只测试，不发布）
-        type: string
-        required: false
+      publish:
+        description: 发布正式包（自动读取版本并创建 Git 标签）
+        type: boolean
+        default: false
       live:
         description: 使用线上 Key 安装套件、导入配置并验证 Agent（消耗额度）
         type: boolean
@@ -33,7 +33,7 @@ permissions:
 
 jobs:
   verify:
-    if: ${{ !inputs.release_tag || inputs.live }}
+    if: ${{ !inputs.publish || inputs.live }}
     outputs:
       sha: ${{ steps.checkout.outputs.commit }}
     name: 构建与测试
@@ -44,7 +44,7 @@ jobs:
       - uses: actions/checkout@v4
         id: checkout
         with:
-          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
+          ref: ${{ github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: '22.x'
@@ -64,12 +64,12 @@ jobs:
   installed:
     if: inputs.live
     needs: verify
-    name: 线上套件 / ${{ (inputs.release_tag || inputs.require_all) && '完整' || '授权' }} / ${{ matrix.os }}
+    name: 线上套件 / ${{ (inputs.publish || inputs.require_all) && '完整' || '授权' }} / ${{ matrix.os }}
     strategy:
       fail-fast: false
       max-parallel: 1
       matrix:
-        os: ${{ fromJSON((inputs.release_tag || inputs.platform == 'all') && '["windows","macos","linux"]' || format('["{0}"]', inputs.platform)) }}
+        os: ${{ fromJSON((inputs.publish || inputs.platform == 'all') && '["windows","macos","linux"]' || format('["{0}"]', inputs.platform)) }}
     runs-on: ${{ matrix.os == 'windows' && 'windows-2025' || matrix.os == 'macos' && 'macos-15' || 'ubuntu-24.04' }}
     timeout-minutes: 90
     steps:
@@ -127,7 +127,7 @@ jobs:
         shell: bash
         env:
           TOKEN_MATRIX_E2E_KEY: ${{ secrets.TOKEN_MATRIX_E2E_KEY }}
-          REQUIRE_ALL: ${{ inputs.release_tag != '' || inputs.require_all }}
+          REQUIRE_ALL: ${{ inputs.publish || inputs.require_all }}
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
           PYTHONUTF8: '1'
         run: |
@@ -143,11 +143,8 @@ jobs:
           fi
 
   publish:
-    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && ((!inputs.live && needs.verify.result == 'skipped' && needs.installed.result == 'skipped') || (inputs.live && needs.verify.result == 'success' && needs.installed.result == 'success')) }}
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.publish && ((!inputs.live && needs.verify.result == 'skipped' && needs.installed.result == 'skipped') || (inputs.live && needs.verify.result == 'success' && needs.installed.result == 'success')) }}
     needs: [verify, installed]
     permissions:
       contents: write
     uses: ./.github/workflows/release.yml
-    with:
-      tag: ${{ inputs.release_tag }}
-      tested_sha: ${{ needs.verify.outputs.sha }}

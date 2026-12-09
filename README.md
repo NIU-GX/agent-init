@@ -54,14 +54,7 @@ npm run tauri build
 
 安装助手运行时从 Token Matrix 获取 Skill，手动验收和标签发布均无需配置 Skill 地址、公钥或签名。工作流未配置 Windows 代码签名或 Apple 开发者签名与公证，系统可能显示发布者提示。macOS 包使用 ad-hoc 签名（`bundle.macOS.signingIdentity` 为 `-`），保证整个应用的签名完整：否则从浏览器下载后会被提示「已损坏」，而不是可以在「隐私与安全性」里放行的「无法验证开发者」。
 
-将项目推送到 GitHub 后，给待发布的提交打标签并推送。标签为 `v` 加上 `src-tauri/tauri.conf.json` 中的版本号。例如，发布 0.1.0 时：
-
-```sh
-git tag v0.1.0
-git push origin v0.1.0
-```
-
-推送标签后，在 Actions 的「桌面端 CI/CD」点击 Run workflow，填写发布标签。默认直接构建并发布；勾选「使用线上 Key 安装套件、导入配置并验证 Agent」则先执行完整线上验收。标签留空只测试，不发布，详见[测试规则](./TESTING.md)。需要内测时可手动运行「内测安装包」，在该次运行的产物中下载安装包（保留 14 天）。
+在 Actions 的「桌面端 CI/CD」点击 Run workflow，选择分支，勾选「发布正式包」。流程从所选提交的 `src-tauri/tauri.conf.json` 读取版本，打包成功后自动创建 Git 标签并发布，不需要手动打标签。核心流程改动可同时勾选「使用线上 Key 安装套件、导入配置并验证 Agent」，先完整验收再发布。不勾选「发布正式包」只测试，不创建标签。需要内测包时仍可运行「内测安装包」。
 
 ## OpenSpec 工作流
 
