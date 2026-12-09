@@ -8,6 +8,24 @@ const sources = [
   ['gemini', 'Antigravity CLI', 'gemini', 'gemini'],
 ];
 
+// 服务端可以把发布清单里的制品换成自己的版本和下载源；说明文字和其余字段必须与本提交一致。
+const serverOwned = target => {
+  const {version, artifact, lifecycle, ...rest} = target;
+  const {urls, sha256, ...artifactRest} = artifact ?? {};
+  const {minimum, ...lifecycleRest} = lifecycle ?? {};
+  return {...rest, ...(artifact && {artifact:artifactRest}), ...(lifecycle && {lifecycle:lifecycleRest})};
+};
+
+export function comparable(markdown) {
+  const text = markdown.replaceAll('\r\n','\n').trim();
+  const match = /^(.*## 发布清单\s*```json\n)(.*?)(\n```.*)$/s.exec(text);
+  if (!match) return text;
+  let manifest;
+  try { manifest = JSON.parse(match[2]); } catch { return text; }
+  manifest.targets = manifest.targets?.map(serverOwned);
+  return JSON.stringify([match[1], manifest, match[3]]);
+}
+
 export async function verifyPublished(key, requireAll, request = fetch) {
   if (!key) throw Error('缺少 TOKEN_MATRIX_E2E_KEY');
   async function get(path) {
@@ -30,8 +48,7 @@ export async function verifyPublished(key, requireAll, request = fetch) {
         value?.object === 'sub2api.setup_skill' && value.platform === route ? value.data : undefined;
     }
     const local = await readFile(new URL(`../../skills/setup-${folder}/SKILL.md`, import.meta.url), 'utf8');
-    const normalize = text => text.replaceAll('\r\n','\n').trim();
-    if (typeof published !== 'string' || normalize(local) !== normalize(published)) {
+    if (typeof published !== 'string' || comparable(local) !== comparable(published)) {
       throw Error(`${route} 的线上 Skill 与本提交不同`);
     }
   }
