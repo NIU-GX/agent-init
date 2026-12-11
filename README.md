@@ -80,7 +80,7 @@ package.json 中通过 overrides 将 OpenSpec 的间接依赖 cross-spawn 固定
 
 ## 安装向导
 
-输入 Token Matrix API Key 后，安装页按模型权限生成 CC Switch、Orca 和授权 Agent 的计划。正式版在每轮安装开始时通过 `GET /v1/setup/suite` 获取统一安装说明，随包 Pi 按当前组件依次执行。开发版和 `local-skills` 构建使用同一份 [setup-suite/SKILL.md](skills/setup-suite/SKILL.md)。页面展示当前动作、已就绪数、执行时间和最近 120 条活动。
+输入 Token Matrix API Key 后，安装页按模型权限生成 CC Switch、Orca 和授权 Agent 的计划。正式版在每轮安装开始时通过 `GET /v1/setup/suite` 获取统一安装说明，随包 Pi 按当前组件依次执行。开发版和 `local-skills` 构建使用同一份 [setup-suite/SKILL.md](skills/setup-suite/SKILL.md)。页面展示当前动作、已就绪数、执行时间和最近 120 条活动。诊断日志记录 Pi 的任务参数、每轮模型回复（文本、思考摘要、工具调用和令牌用量）、工具参数与返回内容（`run_command` 的命令、标准输出和标准错误）、回执、关联任务、耗时和错误类别。外部文本逐条截断，隐藏本次 Key 和常见令牌格式，用户主目录写作 `~`。
 
 首次配置时，助手把供应商链接交给已安装的 CC Switch。请确认导入并启用 Token Matrix，然后回到助手点击「已确认，验证」。助手核对活动配置，并通过实际客户端请求随机口令。已交付的导入请求会被记录，重试或重启后可继续验证；如果取消了导入，可以手动重新打开导入窗口。之后通过「管理配置」在 CC Switch 修改 Key、模型、供应商及备份。
 
@@ -92,7 +92,7 @@ package.json 中通过 overrides 将 OpenSpec 的间接依赖 cross-spawn 固定
 
 ### 安装日志与问题反馈
 
-发布版和开发版都会在应用数据目录写入 `logs/setup.log`。Windows 默认位置为 `%APPDATA%\com.agentinit.app\logs`。单份日志上限为 128 KiB，上一份为 `setup.previous.log`。开发版也向启动终端输出日志。
+发布版和开发版都会在应用数据目录写入 `logs/setup.log`。Windows 默认位置为 `%APPDATA%\com.agentinit.app\logs`。单份日志上限为 2 MiB，上一份为 `setup.previous.log`。开发版也向启动终端输出日志。
 
 在安装助手任意页面点击 **问题反馈**。展开 **查看本机日志位置** 可复制文件路径。可多选问题类型并填写问题描述，点击 **发送反馈** 后把收到的编号提供给支持人员。持续安装十分钟时页面会提示反馈。发送反馈自动使用向导当前连接的密钥。网络或鉴权故障时也可手动发送本机日志文件。
 

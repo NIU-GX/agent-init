@@ -1,6 +1,7 @@
 use super::{
     Diagnostics, Result,
     catalog::ResolvedSkill,
+    diagnostics::excerpt,
     models::{Models, PiModel, diagnostic_name},
     task::{FAILURE_CODES, Job, known_failure},
 };
@@ -81,9 +82,13 @@ async fn choose_at_gateway(
     log.write(
         "INFO",
         "models.client",
-        format_args!("准备通过 Pi 推理，候选数={}", candidates.len()),
+        format_args!(
+            "准备通过 Pi 推理，候选数={}，输入={}",
+            candidates.len(),
+            excerpt(&context.to_string(), key, 6000)
+        ),
     );
-    let candidate = infer(command, selection, gateway, &prompt, log).await?;
+    let candidate = infer(command, selection, gateway, &prompt, log, key).await?;
     let model = models.client_name(candidate).inspect_err(|_| {
         log.write(
             "WARN",
@@ -136,6 +141,7 @@ async fn infer(
     gateway: &str,
     prompt: &str,
     log: &Diagnostics,
+    key: &str,
 ) -> Result<usize> {
     let mut child = command.spawn().map_err(|error| {
         log.write(
@@ -177,7 +183,7 @@ async fn infer(
         );
         tokio::time::timeout(
             Duration::from_secs(90),
-            ask(&mut stdin, &mut reader, prompt, log),
+            ask(&mut stdin, &mut reader, prompt, log, key),
         )
         .await
         .map_err(|_| "piInferenceTimeout")?
@@ -568,6 +574,25 @@ pub(super) async fn execute_skill(
         Err(_) => return Err("piWorkspace"),
     }
     fs::write(dir.join("setup-context.json"), context.to_string()).map_err(|_| "piWorkspace")?;
+    let task_id = job
+        .map(|j| j.id.as_str())
+        .or_else(|| progress.map(|p| p.id.as_str()))
+        .unwrap_or("manage");
+    let prompt = "同一轮读取 active-skill/SKILL.md 和 setup-context.json。按 operation 执行 Skill。同一阶段互不依赖的只读检查可以合并，写入操作遵循 Skill 的事务顺序。每次 run_command 填写 purpose。完成后将结果写入 skill-result.json。";
+    log.write(
+        "INFO",
+        "skill.input",
+        format_args!(
+            "任务={task_id}，Skill 字节={}，Skill SHA-256={}，提示词={}，任务参数={}",
+            instructions.len(),
+            {
+                use sha2::{Digest, Sha256};
+                format!("{:x}", Sha256::digest(instructions.as_bytes()))
+            },
+            excerpt(prompt, key, 1000),
+            excerpt(&context.to_string(), key, 6000)
+        ),
+    );
     let model = context["piModel"].as_str().ok_or("piModel")?;
     let api = context["piProvider"]["api"].as_str().ok_or("piProtocol")?;
     let gateway = context["piProvider"]["baseUrl"]
@@ -592,7 +617,6 @@ pub(super) async fn execute_skill(
     )
     .await
     .map_err(|_| "piTimeout")??;
-    let prompt = "同一轮读取 active-skill/SKILL.md 和 setup-context.json。按 operation 执行 Skill。同一阶段互不依赖的只读检查可以合并，写入操作遵循 Skill 的事务顺序。每次 run_command 填写 purpose。完成后将结果写入 skill-result.json。";
     stdin
         .write_all(format!("{}\n", json!({"type":"prompt","message":prompt})).as_bytes())
         .await
@@ -613,10 +637,7 @@ pub(super) async fn execute_skill(
     let mut active_calls = std::collections::HashMap::new();
     let mut script_writes = std::collections::HashMap::new();
     let mut published_script = None;
-    let task_id = job
-        .map(|j| j.id.as_str())
-        .or_else(|| progress.map(|p| p.id.as_str()))
-        .unwrap_or("manage");
+    let mut turns = 0;
     loop {
         let event = tokio::select! {
             event = read_event(&mut reader) => event?,
@@ -633,11 +654,23 @@ pub(super) async fn execute_skill(
         match event["type"].as_str() {
             Some("turn_start") => {
                 turn_started = Instant::now();
+                turns += 1;
                 if let Some(p) = progress {
                     p.event("Pi 正在根据上一步结果选择操作".into());
                 }
             }
             Some("auto_retry_start") => {
+                log.write(
+                    "WARN",
+                    "skill.inference",
+                    format_args!(
+                        "任务={task_id}，模型请求计划重试 {}/{}，等待={}ms，错误={}",
+                        event["attempt"].as_u64().unwrap_or(1),
+                        event["maxAttempts"].as_u64().unwrap_or(0),
+                        event["delayMs"].as_u64().unwrap_or(0),
+                        excerpt(event["errorMessage"].as_str().unwrap_or(""), key, 800)
+                    ),
+                );
                 if let Some(p) = progress {
                     p.event(format!(
                         "模型请求重试，第 {} 次，等待 {} ms",
@@ -700,10 +733,15 @@ pub(super) async fn execute_skill(
                     script_writes.insert(call_id.to_owned(), content);
                 }
                 active_calls.insert(call_id.to_owned(), (calls, Instant::now(), label));
+                // write 的正文可能是整份脚本，其余工具的参数通常很短。
+                let limit = if tool == "write" { 3000 } else { 2000 };
                 log.write(
                     "INFO",
                     "skill.tool",
-                    format_args!("任务={task_id}，调用#{calls}，开始 {tool}{context}"),
+                    format_args!(
+                        "任务={task_id}，调用#{calls}，开始 {tool}{context}，参数={}",
+                        excerpt(&event["args"].to_string(), key, limit)
+                    ),
                 );
             }
             Some("tool_execution_end") => {
@@ -724,6 +762,7 @@ pub(super) async fn execute_skill(
                 } else {
                     "INFO"
                 };
+                let call_index = timing.as_ref().map(|(index, _, _)| *index);
                 let call = timing
                     .map(|(index, started, label)| {
                         if let Some(j) = job {
@@ -754,6 +793,7 @@ pub(super) async fn execute_skill(
                         "任务={task_id}，{call}，结束 {tool}，工具报错={failed}{exit_info}{hint}"
                     ),
                 );
+                log_tool_output(log, task_id, call_index, tool, &event, level == "WARN", key);
                 if let (Some(spawn), Some(exit)) = (
                     detail["probeTiming"]["spawnMs"].as_u64(),
                     detail["probeTiming"]["exitMs"].as_u64(),
@@ -843,7 +883,14 @@ pub(super) async fn execute_skill(
                 log.write(
                     "WARN",
                     "skill.inference",
-                    format_args!("任务={task_id}，{detail}"),
+                    format_args!(
+                        "任务={task_id}，{detail}，错误={}",
+                        excerpt(
+                            event["message"]["errorMessage"].as_str().unwrap_or(""),
+                            key,
+                            800
+                        )
+                    ),
                 );
                 if let Some(p) = progress {
                     p.event(detail);
@@ -862,27 +909,185 @@ pub(super) async fn execute_skill(
             }
             Some("message_end") if event["message"]["role"] == "assistant" => {
                 inference_failure = None;
+                log_reply(log, task_id, turns, &event["message"], key);
             }
             Some("agent_settled") => {
                 if event["aborted"] == true {
+                    log.write(
+                        "WARN",
+                        "skill.result",
+                        format_args!("任务={task_id}，Pi 会话已中止"),
+                    );
                     return Err("cancelled");
                 }
                 if let Some(code) = inference_failure {
+                    log.write(
+                        "WARN",
+                        "skill.result",
+                        format_args!("任务={task_id}，会话以模型请求失败结束，错误码={code}"),
+                    );
                     return Err(code);
                 }
-                let result = read_json(&result_path)?;
-                if result["challenge"] != challenge {
+                let result = read_json(&result_path).inspect_err(|code| {
+                    log.write(
+                        "WARN",
+                        "skill.result",
+                        format_args!(
+                            "任务={task_id}，会话结束但没有可用的 skill-result.json，错误码={code}，模型轮次={turns}，工具调用={calls}"
+                        ),
+                    )
+                })?;
+                let matches = result["challenge"] == challenge;
+                log.write(
+                    if matches { "INFO" } else { "WARN" },
+                    "skill.result",
+                    format_args!(
+                        "任务={task_id}，回执挑战{}，回执={}",
+                        if matches { "一致" } else { "不一致" },
+                        excerpt(&result.to_string(), key, 3000)
+                    ),
+                );
+                if !matches {
                     return Err("skillIncomplete");
                 }
                 if job.is_some() {
-                    validate_proof(&result["entry"], &proofs)?;
+                    validate_proof(&result["entry"], &proofs).inspect_err(|code| {
+                        log.write(
+                            "WARN",
+                            "skill.result",
+                            format_args!(
+                                "任务={task_id}，回执入口未通过探针核对，错误码={code}，已记录探针={}",
+                                proofs.len()
+                            ),
+                        )
+                    })?;
                 }
                 return Ok(result);
             }
-            Some("response") if event["success"] == false => return Err("piInference"),
+            Some("auto_retry_end") if event["success"] == false => {
+                log.write(
+                    "WARN",
+                    "skill.inference",
+                    format_args!(
+                        "任务={task_id}，模型请求重试已用尽，最后错误={}",
+                        excerpt(event["finalError"].as_str().unwrap_or(""), key, 800)
+                    ),
+                );
+            }
+            Some("response") if event["success"] == false => {
+                log.write(
+                    "WARN",
+                    "skill.inference",
+                    format_args!(
+                        "任务={task_id}，Pi 拒绝 {} 命令，错误={}",
+                        excerpt(event["command"].as_str().unwrap_or(""), key, 64),
+                        excerpt(event["error"].as_str().unwrap_or(""), key, 800)
+                    ),
+                );
+                return Err("piInference");
+            }
             _ => (),
         }
     }
+}
+
+// 模型每轮输出：文本、思考摘要、工具调用（参数在工具开始时记录）和用量。
+fn log_reply(log: &Diagnostics, task_id: &str, turn: u32, message: &Value, key: &str) {
+    let blocks = message["content"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let joined = |kind: &str, field: &str| {
+        blocks
+            .iter()
+            .filter(|b| b["type"] == kind)
+            .filter_map(|b| b[field].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let calls = blocks
+        .iter()
+        .filter(|b| b["type"] == "toolCall")
+        .map(|b| {
+            let mut call = b["name"].as_str().unwrap_or("?").to_owned();
+            if let Some(error) = b["argumentsError"].as_str() {
+                call.push_str(&format!("（参数无效：{}）", excerpt(error, key, 600)));
+            }
+            call
+        })
+        .collect::<Vec<_>>()
+        .join("、");
+    let usage = &message["usage"];
+    let error = message["errorMessage"]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(|text| format!("，错误={}", excerpt(text, key, 800)))
+        .unwrap_or_default();
+    log.write(
+        if message["stopReason"] == "error" { "WARN" } else { "INFO" },
+        "skill.llm",
+        format_args!(
+            "任务={task_id}，第 {turn} 轮回复，结束原因={}，耗时={}ms，令牌 输入={} 输出={} 缓存读={}，响应模型={}，文本={}，思考={}，工具调用=[{calls}]{error}",
+            message["stopReason"].as_str().unwrap_or("未知"),
+            message["durationMs"].as_u64().map_or("未知".into(), |n| n.to_string()),
+            usage["input"].as_u64().unwrap_or(0),
+            usage["output"].as_u64().unwrap_or(0),
+            usage["cacheRead"].as_u64().unwrap_or(0),
+            excerpt(
+                message["responseModel"]
+                    .as_str()
+                    .or(message["model"].as_str())
+                    .unwrap_or(""),
+                key,
+                120
+            ),
+            excerpt(&joined("text", "text"), key, 2000),
+            excerpt(&joined("thinking", "thinking"), key, 1500),
+        ),
+    );
+}
+
+// 工具返回给模型的内容。run_command 拆出标准输出和标准错误，失败时保留更多末尾内容。
+fn log_tool_output(
+    log: &Diagnostics,
+    task_id: &str,
+    call_index: Option<usize>,
+    tool: &str,
+    event: &Value,
+    failed: bool,
+    key: &str,
+) {
+    let text: String = event["result"]["content"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|part| part["text"].as_str())
+        .collect();
+    let output = serde_json::from_str::<Value>(&text)
+        .ok()
+        .filter(|_| tool == "run_command" && event["isError"] != true);
+    let message = match output {
+        Some(out) => {
+            let limit = if failed { 4000 } else { 2000 };
+            format!(
+                "标准输出={}，标准错误={}",
+                excerpt(out["stdout"].as_str().unwrap_or(""), key, limit),
+                excerpt(out["stderr"].as_str().unwrap_or(""), key, limit)
+            )
+        }
+        // read 返回的通常是已知的 Skill 和任务参数，只保留开头供核对。
+        None if tool == "read" && !failed => format!("结果={}", excerpt(&text, key, 400)),
+        None => format!("结果={}", excerpt(&text, key, 1500)),
+    };
+    let call = call_index
+        .map(|index| format!("调用#{index}"))
+        .unwrap_or_else(|| "缺少开始事件".into());
+    log.write(
+        if failed { "WARN" } else { "INFO" },
+        "skill.output",
+        format_args!("任务={task_id}，{call}，{tool} 返回，{message}"),
+    );
 }
 
 fn validate_proof(entry: &Value, proofs: &[(PathBuf, Option<PathBuf>)]) -> Result<()> {
@@ -1043,6 +1248,7 @@ async fn ask(
     reader: &mut RpcReader,
     prompt: &str,
     log: &Diagnostics,
+    key: &str,
 ) -> Result<usize> {
     let request = json!({"type":"prompt","id":"choose","message":prompt});
     stdin
@@ -1084,12 +1290,26 @@ async fn ask(
                     log.write(
                         "INFO",
                         "pi.retry",
-                        format_args!("同一启动模型计划重试 {retry}/{max}，等待={delay}ms"),
+                        format_args!(
+                            "同一启动模型计划重试 {retry}/{max}，等待={delay}ms，错误={}",
+                            excerpt(event["errorMessage"].as_str().unwrap_or(""), key, 800)
+                        ),
                     );
                 }
             }
+            Some("auto_retry_end") if event["success"] == false => {
+                log.write(
+                    "WARN",
+                    "pi.retry",
+                    format_args!(
+                        "同一启动模型重试已用尽，最后错误={}",
+                        excerpt(event["finalError"].as_str().unwrap_or(""), key, 800)
+                    ),
+                );
+            }
             Some("message_end") if event["message"]["role"] == "assistant" => {
                 let reply = &event["message"];
+                log_reply(log, "选模", attempts, reply, key);
                 choice = read_choice(reply);
                 let elapsed = turn_started
                     .take()
@@ -1337,7 +1557,7 @@ mod tests {
                 assert!(trace.contains(expected), "未记录 {expected}");
             }
             assert!(
-                !trace.contains("private-gateway-detail") && !trace.contains("example-test-only")
+                trace.contains("private-gateway-detail") && !trace.contains("example-test-only")
             );
         }
     }

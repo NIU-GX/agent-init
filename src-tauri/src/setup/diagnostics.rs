@@ -10,7 +10,8 @@ use std::{
 
 const RECENT_LINES: usize = 1024;
 const REPORT_BYTES: usize = 192 * 1024;
-const MAX_BYTES: u64 = 128 * 1024;
+// 模型输入输出和命令输出按条截断后写入，本地保留当前与上一份各 2 MiB。
+const MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 pub struct Diagnostics {
     pub(super) file: PathBuf,
@@ -38,7 +39,7 @@ impl Diagnostics {
         }
     }
 
-    // 调用方仅提供固定阶段、受控分类与数值，禁止传入外部响应或错误文本。
+    // 外部文本（模型输入输出、命令及其输出、错误正文）须先经 excerpt 脱敏、截断并转义为单行。
     pub fn write(&self, level: &str, stage: &str, message: fmt::Arguments<'_>) {
         let Ok(mut recent) = self.recent.lock() else {
             return;
@@ -71,7 +72,11 @@ impl Diagnostics {
         let mut lines = Vec::new();
         let mut remaining = REPORT_BYTES;
         for line in recent.iter().rev() {
-            let safe = line.replace(key, "[已隐藏]");
+            let safe = if key.is_empty() {
+                line.clone()
+            } else {
+                line.replace(key, "[已隐藏]")
+            };
             // 整份反馈还有任务、模型和描述字段，按 JSON 转义后的字节数预留空间。
             let encoded = serde_json::to_vec(&safe).expect("日志字符串").len() - 2;
             if encoded > remaining {
@@ -121,6 +126,76 @@ impl Diagnostics {
             .cloned()
             .unwrap_or_default()
     }
+}
+
+const HIDDEN: &str = "[已隐藏]";
+
+// 与 Pi 扩展的脱敏规则一致：隐藏本次 Key、常见令牌格式，并把用户主目录写作 ~。
+fn redact(text: &str, key: &str) -> String {
+    let mut text = if key.len() >= 5 {
+        text.replace(key, HIDDEN)
+    } else {
+        text.to_owned()
+    };
+    for var in ["USERPROFILE", "HOME"] {
+        let Some(home) = std::env::var_os(var) else {
+            continue;
+        };
+        let home = home.to_string_lossy();
+        let home = home.trim_end_matches(['/', '\\']);
+        if home.len() > 3 {
+            // JSON 文本里的 Windows 路径以双反斜杠出现。
+            text = text
+                .replace(&home.replace('\\', "\\\\"), "~")
+                .replace(home, "~");
+        }
+    }
+    let token = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    'scan: while !rest.is_empty() {
+        let boundary = out.chars().next_back().is_none_or(|c| !token(c));
+        for prefix in ["sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "Bearer "] {
+            if boundary && rest.starts_with(prefix) {
+                let body = &rest[prefix.len()..];
+                let len = body.find(|c: char| !token(c)).unwrap_or(body.len());
+                if len >= 12 {
+                    out.push_str(if prefix == "Bearer " { "Bearer " } else { "" });
+                    out.push_str(HIDDEN);
+                    rest = &body[len..];
+                    continue 'scan;
+                }
+            }
+        }
+        let c = rest.chars().next().unwrap();
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+/// 脱敏后保留开头四分之一和结尾其余部分（错误通常在末尾），返回带引号的单行 JSON 字符串。
+pub(super) fn excerpt(text: &str, key: &str, limit: usize) -> String {
+    let text = redact(text, key);
+    let clipped = if text.len() > limit {
+        let mut head = limit / 4;
+        while !text.is_char_boundary(head) {
+            head -= 1;
+        }
+        let mut tail = text.len() - (limit - limit / 4);
+        while !text.is_char_boundary(tail) {
+            tail += 1;
+        }
+        format!(
+            "{}…（省略 {} 字节）…{}",
+            &text[..head],
+            tail - head,
+            &text[tail..]
+        )
+    } else {
+        text
+    };
+    serde_json::to_string(&clipped).expect("日志字符串")
 }
 
 fn append(path: &Path, line: &[u8], limit: u64) -> io::Result<()> {
@@ -198,6 +273,20 @@ mod tests {
         ];
         log.recent.lock().unwrap().extend(lines);
         assert_eq!(log.report("key"), "[已隐藏]\n最新\n");
+    }
+
+    #[test]
+    fn excerpt_redacts_secrets_and_keeps_both_ends_on_one_line() {
+        let text = "key=fixture-secret-key Authorization: Bearer abcdefghijklmnop sk-abcdefghijklmnop task-abcdefghijklmnopq\n第二行";
+        let safe = excerpt(text, "fixture-secret-key", 1000);
+        assert_eq!(
+            safe,
+            "\"key=[已隐藏] Authorization: Bearer [已隐藏] [已隐藏] task-abcdefghijklmnopq\\n第二行\""
+        );
+        let long = format!("开头{}结尾的错误", "中".repeat(400));
+        let clipped: String = serde_json::from_str(&excerpt(&long, "", 100)).unwrap();
+        assert!(clipped.starts_with("开头") && clipped.ends_with("结尾的错误"));
+        assert!(clipped.contains("字节）…") && clipped.len() < 160);
     }
 
     #[test]

@@ -1051,6 +1051,19 @@ mod tests {
         assert!(events.contains("HTTP 429"));
         assert!(!events.contains("private-retry-fixture"));
         assert!(!events.contains(key));
+        let logs = progress.log.report(key);
+        for expected in [
+            "[skill.input]",
+            "[skill.llm]",
+            "[skill.tool]",
+            "[skill.output]",
+            "[skill.result]",
+            "调用#3，run_command 返回，标准输出=\"v",
+            "private-retry-fixture",
+        ] {
+            assert!(logs.contains(expected), "缺少套件诊断记录 {expected}");
+        }
+        assert!(!logs.contains(key));
     }
     #[test]
     fn plan_requires_matching_family_and_tool_and_deduplicates() {

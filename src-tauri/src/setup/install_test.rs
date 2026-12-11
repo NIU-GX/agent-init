@@ -88,8 +88,15 @@ async fn check_install(scenario: &str) {
     ] {
         assert!(logs.contains(expected), "缺少诊断记录 {expected}");
     }
-    assert!(!logs.contains("private-fixture-detail"));
-    assert!(!logs.contains(KEY) && !logs.contains(&root.path().display().to_string()));
+    // 失败命令的输出、模型回复和回执写入日志，本次 Key 一律隐藏。
+    for expected in [
+        "[skill.input]",
+        "[skill.llm]",
+        "标准错误=\"EACCES private-fixture-detail",
+    ] {
+        assert!(logs.contains(expected), "缺少诊断记录 {expected}");
+    }
+    assert!(!logs.contains(KEY));
     let failure = match scenario {
         "restoreConflict" => Some(("detect", "restoreConflict", "恢复操作")),
         "updatePermission" => Some(("upgrade", "updatePermission", "更高权限")),
@@ -106,7 +113,13 @@ async fn check_install(scenario: &str) {
         assert!(logs.contains(&format!("步骤={phase}，错误码={code}")));
         assert!(logs.contains(&format!("安装返回={code}，存在待恢复记录=false")));
         assert!(!snapshot.to_string().contains("private-fixture-cause"));
-        assert!(!logs.contains("private-fixture-cause"));
+        if scenario == "unknownCause" {
+            assert!(logs.contains(
+                "开始 setup_failure，参数=\"{\\\"cause\\\":\\\"private-fixture-cause\\\"}\""
+            ));
+        } else {
+            assert!(!logs.contains("private-fixture-cause"));
+        }
         return;
     }
     let trace: Value = serde_json::from_slice(
